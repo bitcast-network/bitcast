@@ -37,10 +37,15 @@ class LLMMatcher(Protocol):
 
 @dataclass(frozen=True)
 class BriefResult:
-    """One (video, brief) evaluation: reward share and creator-facing feedback (None when all met)."""
+    """One (video, brief) evaluation: reward share and creator-facing feedback (None when all met).
+
+    ``evaluated`` is False when the brief was never scored (failed prescreening or the
+    requirements model was unavailable); such results carry no full-compliance reward.
+    """
 
     compliance: float
     reasoning: str | None
+    evaluated: bool = True
 
 
 def check_channel_selected(brief: dict, channel_id: str) -> bool:
@@ -174,13 +179,13 @@ async def match_briefs(
 
     async def evaluate(brief: dict, is_eligible: bool) -> BriefResult:
         if not is_eligible:
-            return BriefResult(compliance=0.0, reasoning=PRESCREEN_FAILED)
+            return BriefResult(compliance=0.0, reasoning=PRESCREEN_FAILED, evaluated=False)
         async with semaphore:
             try:
                 return await score_brief(llm, brief, video_data, transcript)
             except LLMError as err:
                 bt.logging.warning(f"Requirements evaluation failed for brief {brief.get('id')}: {err}")
-                return BriefResult(compliance=0.0, reasoning=EVALUATION_UNAVAILABLE)
+                return BriefResult(compliance=0.0, reasoning=EVALUATION_UNAVAILABLE, evaluated=False)
 
     return list(await asyncio.gather(*(evaluate(brief, ok) for brief, ok in zip(briefs, eligible, strict=True))))
 

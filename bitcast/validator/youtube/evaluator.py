@@ -243,8 +243,8 @@ class YouTubeEvaluator(PlatformEvaluator):
         decision["brief_reasonings"] = [result.reasoning for result in results]
         decision["contentAgainstBriefCheck"] = [result.compliance > 0 for result in results]
         decision["brief_compliance"] = [result.compliance for result in results]
-        matched = [(brief, result) for brief, result in zip(briefs, results, strict=True) if result.compliance > 0]
-        if not matched:
+        evaluated = [(brief, result) for brief, result in zip(briefs, results, strict=True) if result.evaluated]
+        if not evaluated:
             return entry
 
         score_info = await scoring.calculate_video_score(
@@ -253,19 +253,11 @@ class YouTubeEvaluator(PlatformEvaluator):
         entry["base_score"] = score_info["score"]
         entry["scoring_method"] = score_info["scoring_method"]
         entry["daily_analytics"] = score_info["daily_analytics"]
-        # Reporting-only companion series; never merged into daily_analytics,
-        # which is the scoring input.
-        published = parse_timestamp(video_data.get("publishedAt", ""))
-        today = datetime.now(UTC).date()
-        entry["daily_reporting"] = await client.get_video_daily_reporting(
-            video_id, is_ypp, published.date() if published else today - timedelta(days=YT_LOOKBACK), today
-        )
 
-        # Score every matched brief, then pay the best-paying regular brief plus
-        # every product placement. The published usd_target is the earned amount;
+        # Score every evaluated brief. The published usd_target is the earned amount;
         # full_usd_target is what full compliance would have earned.
         candidates: dict[str, dict] = {}
-        for brief, result in matched:
+        for brief, result in evaluated:
             metrics = scoring.calculate_brief_metrics(
                 score_info["curve_input_day1"], score_info["curve_input_day2"], brief
             )
@@ -273,17 +265,39 @@ class YouTubeEvaluator(PlatformEvaluator):
             metrics["compliance"] = result.compliance
             metrics["usd_target"] = metrics["full_usd_target"] * result.compliance
             candidates[brief["id"]] = metrics
-        matching_brief_ids = select_briefs(
-            [brief for brief, _ in matched], {brief_id: m["usd_target"] for brief_id, m in candidates.items()}
+
+        # Pay the best-earning regular brief plus every product placement. A video that
+        # was evaluated but earns nothing still counts its full-compliance reward toward
+        # brief caps (for the briefs it would have been paid for), so a 0% result burns
+        # like any other deduction instead of enlarging other miners' shares.
+        earning = [brief for brief, result in evaluated if result.compliance > 0]
+        if earning:
+            paid_ids = select_briefs(earning, {brief["id"]: candidates[brief["id"]]["usd_target"] for brief in earning})
+            baseline_ids = paid_ids
+        else:
+            paid_ids = []
+            baseline_ids = select_briefs(
+                [brief for brief, _ in evaluated],
+                {brief_id: metrics["full_usd_target"] for brief_id, metrics in candidates.items()},
+            )
+        for brief_id in baseline_ids:
+            full_scores[brief_id] += candidates[brief_id]["full_usd_target"]
+        self.cycle_state.mark_video_scored(video_id)
+        if not paid_ids:
+            return entry
+
+        # Reporting-only companion series; never merged into daily_analytics,
+        # which is the scoring input.
+        published = parse_timestamp(video_data.get("publishedAt", ""))
+        today = datetime.now(UTC).date()
+        entry["daily_reporting"] = await client.get_video_daily_reporting(
+            video_id, is_ypp, published.date() if published else today - timedelta(days=YT_LOOKBACK), today
         )
         entry["matches_brief"] = True
-        entry["matching_brief_ids"] = matching_brief_ids
-        entry["brief_metrics"] = {brief_id: candidates[brief_id] for brief_id in matching_brief_ids}
-        for brief_id in matching_brief_ids:
+        entry["matching_brief_ids"] = paid_ids
+        entry["brief_metrics"] = {brief_id: candidates[brief_id] for brief_id in paid_ids}
+        for brief_id in paid_ids:
             scores[brief_id] += candidates[brief_id]["usd_target"]
-            full_scores[brief_id] += candidates[brief_id]["full_usd_target"]
-
-        self.cycle_state.mark_video_scored(video_id)
         if self.history is not None:
-            self.history.record_match(video_id, channel_id, matching_brief_ids[0])
+            self.history.record_match(video_id, channel_id, paid_ids[0])
         return entry

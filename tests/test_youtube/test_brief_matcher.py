@@ -139,12 +139,13 @@ class TestMatching:
         results = await brief_matcher.match_briefs(llm, briefs, [True, False], VIDEO, "transcript")
         assert llm.calls == 1
         assert results[0].compliance == 1.0
-        assert results[1] == brief_matcher.BriefResult(compliance=0.0, reasoning=brief_matcher.PRESCREEN_FAILED)
+        assert results[1] == brief_matcher.BriefResult(0.0, brief_matcher.PRESCREEN_FAILED, evaluated=False)
 
     async def test_model_failure_is_unmatched_with_retry_notice(self, briefs):
         llm = FakeLLM(error=LLMError("402 credits"))
         results = await brief_matcher.match_briefs(llm, briefs, [True, True], VIDEO, "transcript")
-        assert all(r == brief_matcher.BriefResult(0.0, brief_matcher.EVALUATION_UNAVAILABLE) for r in results)
+        unavailable = brief_matcher.BriefResult(0.0, brief_matcher.EVALUATION_UNAVAILABLE, evaluated=False)
+        assert all(r == unavailable for r in results)
 
 
 class TestSelectBriefs:
