@@ -21,8 +21,10 @@ class Validator(BaseValidatorNeuron):
     """Runs the Bitcast reward cycle and sets weights on chain."""
 
     def __init__(self, config: BitcastConfig) -> None:
-        super().__init__(config)
         settings = get_settings()
+        if not settings.openrouter_api_key:
+            raise SystemExit("OPENROUTER_API_KEY is required: brief requirements are scored through OpenRouter.")
+        super().__init__(config)
         state = config.state_path()
 
         # Initialise Loki log aggregation with per-validator labels

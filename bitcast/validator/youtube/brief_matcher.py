@@ -1,26 +1,51 @@
-"""Brief matching: cheap prescreening gates, then LLM evaluation and selection."""
+"""Brief matching: cheap prescreening gates, requirement scoring and brief selection.
+
+A brief is a list of requirements. Description and duration requirements are
+checked in code; the rest go to the requirements model in one request per
+(video, brief). A video's compliance with a brief is 0 when any mandatory
+requirement is not met, otherwise the weighted share of optional requirements
+met (1.0 when the brief has none). Compliance scales the video's reward.
+"""
 
 import asyncio
+import re
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Protocol
 
 import bittensor as bt
 
-from bitcast.config import YT_VIDEO_RELEASE_BUFFER
+from bitcast.config import REQUIREMENT_MET_THRESHOLD, YT_VIDEO_RELEASE_BUFFER
+from bitcast.validator.llm.client import LLMError
 from bitcast.validator.youtube.timestamps import parse_timestamp
 
 _MAX_CONCURRENT_LLM_CALLS = 5
 PRESCREEN_FAILED = "Failed prescreening (allowed channels, unique identifier or publish window)"
+EVALUATION_UNAVAILABLE = "Evaluation unavailable this cycle; it will be retried."
+_ISO_DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?")
 
 
 class LLMMatcher(Protocol):
     """The slice of the LLM client that brief matching depends on."""
 
-    async def evaluate_content_against_brief(
-        self, brief: dict, duration: str, description: str, transcript: list | str
-    ) -> tuple[bool, str]: ...
+    async def evaluate_requirements(
+        self, brief: dict, video_data: dict, transcript: list | str, requirements: dict[str, str]
+    ) -> dict[str, float]: ...
 
     async def check_for_prompt_injection(self, description: str, transcript: list | str) -> bool: ...
+
+
+@dataclass(frozen=True)
+class BriefResult:
+    """One (video, brief) evaluation: reward share and creator-facing feedback (None when all met).
+
+    ``evaluated`` is False when the brief was never scored (failed prescreening or the
+    requirements model was unavailable); such results carry no full-compliance reward.
+    """
+
+    compliance: float
+    reasoning: str | None
+    evaluated: bool = True
 
 
 def check_channel_selected(brief: dict, channel_id: str) -> bool:
@@ -68,59 +93,113 @@ def prescreen_briefs(briefs: list[dict], video_data: dict, channel_id: str) -> l
     ]
 
 
+def duration_seconds(iso_duration: str) -> int | None:
+    """Seconds in a YouTube ISO 8601 duration such as ``PT1H2M3S``; None when unparseable."""
+    match = _ISO_DURATION.fullmatch(iso_duration or "")
+    if match is None or not any(match.groups()):
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def _normalise_link_text(text: str) -> str:
+    """Casefold and drop ``http(s)://`` and ``www.`` so links match however they are written."""
+    text = re.sub(r"https?://", "", text.casefold())
+    return re.sub(r"(^|[\s/(])www\.", r"\1", text)
+
+
+def check_in_code(requirement: dict, video_data: dict) -> bool | None:
+    """Result of a description or duration requirement; None for model-judged requirements."""
+    if "description_contains" in requirement:
+        description = _normalise_link_text(video_data.get("description") or "")
+        terms = (_normalise_link_text(term).rstrip("/") for term in requirement["description_contains"])
+        return all(term in description for term in terms)
+    if "min_seconds" in requirement or "max_seconds" in requirement:
+        seconds = duration_seconds(video_data.get("duration", ""))
+        if seconds is None:
+            return False
+        if "min_seconds" in requirement:
+            return seconds >= requirement["min_seconds"]
+        return seconds <= requirement["max_seconds"]
+    return None
+
+
+def compliance(requirements: list[dict], met: list[bool]) -> float:
+    """0 if a mandatory requirement is not met, else the weighted share of optional requirements met."""
+    pairs = list(zip(requirements, met, strict=True))
+    if any(req.get("mandatory", False) and not ok for req, ok in pairs):
+        return 0.0
+    optional = [(req.get("weight", 1), ok) for req, ok in pairs if not req.get("mandatory")]
+    total = sum(weight for weight, _ in optional)
+    if total == 0:
+        return 1.0
+    return sum(weight for weight, ok in optional if ok) / total
+
+
+def feedback(requirements: list[dict], met: list[bool], share: float) -> str | None:
+    """Creator-facing summary of what was missed; None when every requirement was met."""
+    pairs = list(zip(requirements, met, strict=True))
+    missed_mandatory = [req["text"] for req, ok in pairs if not ok and req.get("mandatory")]
+    missed_optional = [req["text"] for req, ok in pairs if not ok and not req.get("mandatory")]
+    if missed_mandatory:
+        message = f"Not paid. Mandatory requirement not met: {'; '.join(missed_mandatory)}"
+        return f"{message}. Also not met: {'; '.join(missed_optional)}" if missed_optional else message
+    if missed_optional:
+        return f"Earning {round(share * 100)}% of full payout. Not met: {'; '.join(missed_optional)}"
+    return None
+
+
+async def score_brief(llm: LLMMatcher, brief: dict, video_data: dict, transcript: list | str) -> BriefResult:
+    """Check every requirement of one brief and return the video's compliance with it.
+
+    Raises:
+        LLMError: The requirements model could not answer; nothing is cached.
+    """
+    requirements = brief["requirements"]
+    results = [check_in_code(req, video_data) for req in requirements]
+    questions = {f"r{idx + 1}": req["text"] for idx, req in enumerate(requirements) if results[idx] is None}
+    if questions:
+        p_met = await llm.evaluate_requirements(brief, video_data, transcript, questions)
+        for question_id, probability in p_met.items():
+            results[int(question_id[1:]) - 1] = probability >= REQUIREMENT_MET_THRESHOLD
+    met = [bool(result) for result in results]
+    share = compliance(requirements, met)
+    return BriefResult(compliance=share, reasoning=feedback(requirements, met, share))
+
+
 async def match_briefs(
     llm: LLMMatcher,
     briefs: list[dict],
     eligible: list[bool],
     video_data: dict,
     transcript: list | str,
-) -> tuple[list[bool], list[bool], list[str]]:
-    """LLM-evaluate the eligible briefs and select the winners.
-
-    A video can win at most one regular brief — the matched brief with the
-    highest priority (``weight * boost``) — plus every matched
-    productPlacement brief.
-
-    Returns ``(selected, llm_verdicts, reasonings)``. The raw LLM verdicts are
-    reported alongside the selection so a brief the video satisfied but lost on
-    priority is still visible downstream.
-    """
+) -> list[BriefResult]:
+    """Score every eligible brief; ineligible or unavailable briefs get compliance 0."""
     semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LLM_CALLS)
 
-    async def evaluate(brief: dict, is_eligible: bool) -> tuple[bool, str]:
+    async def evaluate(brief: dict, is_eligible: bool) -> BriefResult:
         if not is_eligible:
-            return False, PRESCREEN_FAILED
+            return BriefResult(compliance=0.0, reasoning=PRESCREEN_FAILED, evaluated=False)
         async with semaphore:
-            return await llm.evaluate_content_against_brief(
-                brief, video_data.get("duration", ""), video_data.get("description", ""), transcript
-            )
+            try:
+                return await score_brief(llm, brief, video_data, transcript)
+            except LLMError as err:
+                bt.logging.warning(f"Requirements evaluation failed for brief {brief.get('id')}: {err}")
+                return BriefResult(compliance=0.0, reasoning=EVALUATION_UNAVAILABLE, evaluated=False)
 
-    results = await asyncio.gather(
-        *(evaluate(brief, is_eligible) for brief, is_eligible in zip(briefs, eligible, strict=True))
-    )
-    raw_matches = [matched for matched, _ in results]
-    reasonings = [reasoning for _, reasoning in results]
-    return _select_matches(briefs, raw_matches), raw_matches, reasonings
+    return list(await asyncio.gather(*(evaluate(brief, ok) for brief, ok in zip(briefs, eligible, strict=True))))
 
 
-def _select_matches(briefs: list[dict], raw_matches: list[bool]) -> list[bool]:
-    selected = [False] * len(briefs)
-    best_regular_idx: int | None = None
-    best_priority = float("-inf")
+def select_briefs(matched: list[dict], earned_usd: dict[str, float]) -> list[str]:
+    """Brief ids a video is paid for: every productPlacement brief plus the best-paying regular one.
 
-    for idx, (brief, matched) in enumerate(zip(briefs, raw_matches, strict=True)):
-        if not matched:
-            continue
-        if brief.get("format") == "productPlacement":
-            selected[idx] = True
-            continue
-        priority = brief.get("weight", 0) * brief.get("boost", 1.0)
-        if priority > best_priority:
-            best_priority = priority
-            best_regular_idx = idx
-
-    if best_regular_idx is not None:
-        selected[best_regular_idx] = True
-        if sum(raw_matches) > sum(selected):
-            bt.logging.info("Multiple regular briefs matched; keeping highest priority only.")
-    return selected
+    ``matched`` is in feed order; ties keep the earlier brief.
+    """
+    placements = [brief["id"] for brief in matched if brief.get("format") == "productPlacement"]
+    regular = [brief["id"] for brief in matched if brief.get("format") != "productPlacement"]
+    if not regular:
+        return placements
+    best = max(regular, key=lambda brief_id: (earned_usd[brief_id], -regular.index(brief_id)))
+    if len(regular) > 1:
+        bt.logging.info("Multiple regular briefs matched; keeping the best-paying one.")
+    return [brief["id"] for brief in matched if brief["id"] == best or brief["id"] in placements]

@@ -4,9 +4,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from bitcast.validator.llm.client import LLMError
 from bitcast.validator.reward.models import MinerResponse
+from bitcast.validator.reward.orchestrator import RewardOrchestrator
 from bitcast.validator.youtube import evaluator as evaluator_module
+from bitcast.validator.youtube.brief_matcher import EVALUATION_UNAVAILABLE
 from bitcast.validator.youtube.evaluator import YouTubeEvaluator
+
+from ..conftest import FakeLLM
+from ..test_reward.test_orchestrator import make_validator
 
 NOW = datetime.now(UTC)
 
@@ -121,6 +127,109 @@ async def test_full_account_evaluation_scores_matched_brief(patched_youtube, bri
     assert account.videos["vid1"]["matching_brief_ids"] == ["brief-1"]
     assert result.aggregated_scores["brief-1"] > 0
     assert result.aggregated_scores["brief-2"] == 0.0
+
+
+class TestCompliance:
+    """Briefs shaped like the validator feed (no ``weight``); compliance scales and selects."""
+
+    @staticmethod
+    def with_optional(brief):
+        brief["requirements"] = [*brief["requirements"], {"text": "Highlight: speed"}, {"text": "Highlight: price"}]
+        return brief
+
+    async def test_earned_target_is_full_target_scaled_by_compliance(self, patched_youtube, briefs):
+        self.with_optional(briefs[0])
+        llm = FakeLLM(matching_ids={"brief-1"}, p_met={"Highlight: price": 0.1})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        account = result.account_results["account_1"]
+        video = account.videos["vid1"]
+        metrics = video["brief_metrics"]["brief-1"]
+        assert metrics["full_usd_target"] > 0
+        assert metrics["usd_target"] == pytest.approx(metrics["full_usd_target"] * 0.5)
+        assert account.scores["brief-1"] == pytest.approx(metrics["usd_target"])
+        assert account.full_scores["brief-1"] == pytest.approx(metrics["full_usd_target"])
+        assert (
+            video["decision_details"]["brief_reasonings"][0] == "Earning 50% of full payout. Not met: Highlight: price"
+        )
+
+    async def test_higher_compliant_reward_wins_over_feed_order(self, patched_youtube, briefs):
+        briefs[1]["format"] = "dedicated"  # same full reward as brief-1
+        self.with_optional(briefs[0])  # brief-1 is first in the feed but only half compliant
+        llm = FakeLLM(matching_ids={"brief-1", "brief-2"}, p_met={"Highlight: price": 0.0})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        video = result.account_results["account_1"].videos["vid1"]
+        assert video["decision_details"]["brief_compliance"] == [0.5, 1.0]
+        assert video["matching_brief_ids"] == ["brief-2"]
+        assert result.aggregated_scores["brief-1"] == 0.0
+
+    async def test_mandatory_miss_is_unmatched(self, patched_youtube, briefs):
+        llm = FakeLLM(matching_ids={"brief-1"}, p_met={"The video is about widgets": 0.2})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        video = result.account_results["account_1"].videos["vid1"]
+        assert video["matches_brief"] is False
+        assert video["decision_details"]["contentAgainstBriefCheck"] == [False, False]
+        assert result.aggregated_scores == {"brief-1": 0.0, "brief-2": 0.0}
+        full = result.account_results["account_1"].full_scores
+        assert sum(value > 0 for value in full.values()) == 1  # evaluated 0% still sizes one brief's cap
+
+    async def test_failed_evaluation_carries_no_full_compliance_reward(self, patched_youtube, briefs):
+        llm = FakeLLM(error=LLMError("402 credits"))
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        account = result.account_results["account_1"]
+        assert account.full_scores == {"brief-1": 0.0, "brief-2": 0.0}
+        assert account.videos["vid1"]["decision_details"]["brief_reasonings"] == [EVALUATION_UNAVAILABLE] * 2
+
+
+class TestCapBaseline:
+    """Evaluator -> orchestrator: an evaluated 0% video burns its share of a capped brief."""
+
+    async def test_zero_compliance_video_still_sizes_the_cap(self, monkeypatch, briefs):
+        videos = (f"vid{n}" for n in range(10))
+
+        class OneVideoPerAccount(FakeYouTubeClient):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.video_id = next(videos)
+
+            async def get_all_uploads(self, max_age_days):
+                return [self.video_id]
+
+            async def get_video_data_batch(self, video_ids, discrete_mode=True):
+                data = (await super().get_video_data_batch(["vid1"]))["vid1"]
+                return {self.video_id: {**data, "title": self.video_id}}
+
+        class CompliantOnlyForVid0:
+            async def evaluate_requirements(self, brief, video_data, transcript, requirements):
+                return dict.fromkeys(requirements, 1.0 if video_data["title"] == "vid0" else 0.0)
+
+            async def check_for_prompt_injection(self, description, transcript):
+                return False
+
+        class TinyBudget:  # every video's weight dwarfs the cap, so the cap binds
+            async def get_alpha_price_usd(self, *, allow_stale=False):
+                return 1.0
+
+            async def get_total_daily_usd(self, *, allow_stale=False):
+                return 1e-6
+
+        async def fake_transcript(video_id, session):
+            return [{"start": 0, "dur": 5, "text": "widgets are great"}]
+
+        monkeypatch.setattr(evaluator_module, "YouTubeClient", OneVideoPerAccount)
+        monkeypatch.setattr(evaluator_module, "get_video_transcript", fake_transcript)
+        brief = {**briefs[0], "cap": 0.5}
+        orchestrator = RewardOrchestrator([YouTubeEvaluator(llm=CompliantOnlyForVid0())], TinyBudget())
+
+        rewards, _ = await orchestrator.calculate_rewards(make_validator(num_uids=3), [0, 1, 2], [brief])
+
+        # Equal full rewards: uid 1 (vid0, 100%) keeps half the cap; uid 2 (vid1, 0%) burns its half.
+        assert rewards[1] == pytest.approx(0.25)
+        assert rewards[2] == 0.0
+        assert rewards[0] == pytest.approx(0.75)
 
 
 class TestAllowedChannels:

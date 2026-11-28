@@ -52,7 +52,7 @@ async def get_briefs(include_all: bool = False, cache_path: Path | None = None) 
 
     if include_all:
         return briefs
-    return [brief for brief in briefs if _is_active(brief)]
+    return [brief for brief in briefs if _is_active(brief) and _has_requirements(brief)]
 
 
 def _fall_back_briefs(cache_path: Path | None, err: Exception) -> list[dict]:
@@ -96,3 +96,11 @@ def _is_active(brief: dict, today: date | None = None) -> bool:
     window_start = start + timedelta(days=YT_REWARD_DELAY)
     window_end = end + timedelta(days=YT_SCORING_WINDOW + YT_REWARD_DELAY)
     return window_start <= today <= window_end
+
+
+def _has_requirements(brief: dict) -> bool:
+    """Only briefs with a non-empty ``requirements`` list can be scored."""
+    if brief.get("requirements"):
+        return True
+    bt.logging.warning(f"Brief {brief.get('id')} has no requirements; skipping.")
+    return False

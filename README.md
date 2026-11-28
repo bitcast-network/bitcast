@@ -9,9 +9,20 @@ YouTube videos satisfying brand briefs; validators verify engagement via the You
 Analytics API, score videos in USD terms, and convert those scores into on-chain weights.
 
 - **Miners** serve YouTube OAuth access tokens for the channels they operate.
-- **Validators** fetch active briefs, evaluate every miner's channels/videos against them
-  (LLM-assisted brief matching), and set weights so emissions track earned USD value.
+- **Validators** fetch active briefs, evaluate every miner's channels/videos against them,
+  and set weights so emissions track earned USD value.
 - Unallocated emission is absorbed by the burn UID (0).
+- **Briefs are lists of requirements** (`requirements`, set in campaign-mgmt), each `mandatory`
+  or optional with a `weight`. Description-link (`description_contains`) and duration
+  (`min_seconds` / `max_seconds`) requirements are checked in code; the rest are judged in one
+  OpenRouter decisions request per video and brief (`perplexity/pplx-decider-v1.3:free`, met at
+  P(MET) ≥ 0.75). A video earns 0 if it misses a mandatory requirement, otherwise its full reward
+  times the weighted share of optional requirements met. Brief caps are sized from full-compliance
+  rewards, so deductions burn rather than move to other miners. When a video matches several
+  regular briefs it is paid for the one with the highest earned reward. Active briefs without
+  `requirements` are skipped.
+- **Validator 3.0.0 requires `OPENROUTER_API_KEY`.** The Chutes provider, `CHUTES_API_KEY` and
+  `LLM_PROVIDER` are removed (3.0.0 ignores them; keep them set only while rolling back to 2.x).
 - **Channel-restricted briefs** carry `allowed_channels` (set on the brief in campaign-mgmt):
   the YouTube channel IDs the brief pays. Validators score such a brief only for those
   channels; an empty list pays nobody. Briefs without the field are open to every channel.
@@ -45,7 +56,7 @@ bitcast/
 │   ├── weights.py       # Weight processing and chain submission
 │   ├── reward/          # Orchestrator, models, scaling math, pricing
 │   ├── youtube/         # YouTube API client, vetting, scoring, brief matching
-│   └── llm/             # OpenRouter/Chute client + verbatim prompts
+│   └── llm/             # OpenRouter client (requirements decisions, injection audit) + prompts
 └── utils/               # Briefs client, signed dashboard publisher, TTL cache
 ```
 

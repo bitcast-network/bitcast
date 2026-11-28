@@ -212,11 +212,13 @@ def calculate_brief_metrics(curve_day1: float, curve_day2: float, brief: dict) -
     }
 
 
-def apply_video_limits(briefs: list[dict], videos: dict[str, dict], scores: dict[str, float]) -> None:
+def apply_video_limits(
+    briefs: list[dict], videos: dict[str, dict], scores: dict[str, float], full_scores: dict[str, float]
+) -> None:
     """Enforce each brief's ``max_count`` FIFO: oldest videos keep their rewards.
 
-    Mutates ``videos`` (zeroing usd targets of excess videos) and ``scores``
-    (subtracting the removed totals).
+    Mutates ``videos`` (zeroing usd targets of excess videos) and ``scores`` /
+    ``full_scores`` (subtracting the removed earned and full-compliance totals).
     """
     for brief in briefs:
         max_count = brief.get("max_count")
@@ -237,7 +239,9 @@ def apply_video_limits(briefs: list[dict], videos: dict[str, dict], scores: dict
         for video_id, video in earning[max_videos:]:
             metrics = video["brief_metrics"][brief["id"]]
             scores[brief["id"]] -= metrics["usd_target"]
+            full_scores[brief["id"]] -= metrics["full_usd_target"]
             metrics["usd_target"] = 0.0
+            metrics["full_usd_target"] = 0.0
             metrics["alpha_target"] = 0.0
             metrics["weight"] = 0.0
             metrics["limitation_status"] = "limited_fifo"

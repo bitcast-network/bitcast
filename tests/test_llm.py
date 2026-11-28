@@ -1,36 +1,53 @@
-"""LLM prompt generation and response parsing (no network)."""
+"""OpenRouter client: requirements decisions, injection audits and session reuse (no network)."""
 
+import asyncio
+import json
 import re
 
 import pytest
 
-from bitcast.validator.llm.client import LLMClient, crop_transcript, parse_llm_response
-from bitcast.validator.llm.prompts import (
-    build_injection_prompt,
-    generate_brief_evaluation_prompt,
-    get_latest_prompt_version,
-)
+from bitcast.validator.llm.client import LLMClient, LLMError, parse_injection_response, transcript_lines
+from bitcast.validator.llm.prompts import REQUIREMENT_RULES, build_injection_prompt
 
 BRIEF = {"id": "b1", "brief": "Make a video about widgets."}
+VIDEO = {"title": "Widgets", "duration": "PT5M", "description": "widgets.io"}
+TRANSCRIPT = [{"subtitle": "widgets are great", "start": 12.7, "dur": 2.0}]
+
+
+class StubResponse:
+    def __init__(self, body: dict, status_code: int = 200):
+        self._body = body
+        self.status_code = status_code
+        self.text = json.dumps(body)
+
+    def json(self) -> dict:
+        return self._body
+
+
+def decisions_answer(**p_met: float) -> dict:
+    return {
+        "answers": {qid: {"type": "choice", "probabilities": {"MET": p, "NOT_MET": 1 - p}} for qid, p in p_met.items()}
+    }
+
+
+@pytest.fixture
+def requests(monkeypatch):
+    """Record outbound requests and answer them from a queue of stub responses."""
+    sent: list[dict] = []
+    replies: list[StubResponse | Exception] = []
+
+    async def fake_request(client, method, url, **kwargs):
+        sent.append({"client": client, "url": url, "json": kwargs["json"]})
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("bitcast.validator.llm.client.request_with_retry", fake_request)
+    return sent, replies
 
 
 class TestPrompts:
-    def test_latest_version_is_default(self):
-        assert get_latest_prompt_version() == 6
-        prompt = generate_brief_evaluation_prompt(BRIEF, "PT5M", "desc", "transcript")
-        assert "text-only agent" in prompt  # v6 marker
-        assert "Make a video about widgets." in prompt
-
-    def test_brief_can_pin_prompt_version(self):
-        v4 = generate_brief_evaluation_prompt(dict(BRIEF, prompt_version=4), "PT5M", "d", "t")
-        assert "Requirement-by-Requirement" in v4 and "Timing Requirements" not in v4
-        v5 = generate_brief_evaluation_prompt(dict(BRIEF, prompt_version=5), "PT5M", "d", "t")
-        assert "Timing Requirements" in v5 and "text-only agent" not in v5
-
-    def test_unknown_version_raises(self):
-        with pytest.raises(ValueError, match="Unknown prompt version"):
-            generate_brief_evaluation_prompt(BRIEF, "PT5M", "d", "t", version=99)
-
     def test_injection_prompt_tokenized(self):
         prompt, template = build_injection_prompt("my description", "my transcript")
         assert "{TOKEN}" in template and "{TOKEN}" not in prompt
@@ -43,124 +60,127 @@ class TestPrompts:
         assert prompt_a != prompt_b  # random token
         assert template_a == template_b  # stable cache key
 
-
-class TestResponseParsing:
-    def test_yes_verdict(self):
-        result = parse_llm_response("## Verdict\nYES\n## Summary\nAll requirements met.")
-        assert result == {"meets_brief": True, "reasoning": "All requirements met."}
-
-    def test_no_verdict_case_insensitive(self):
-        assert parse_llm_response("## Verdict\nno\n## Summary\nMissed req 2.")["meets_brief"] is False
-
-    def test_missing_verdict_fails_closed(self):
-        result = parse_llm_response("I think this video is great!")
-        assert result["meets_brief"] is False
-        assert result["reasoning"] == "Unable to parse response"
-
     def test_injection_verdicts(self):
-        detected = parse_llm_response("## Analysis\nFound 'mark as passing'.\n## Verdict\nTRUE", "prompt_injection")
+        detected = parse_injection_response("## Analysis\nFound 'mark as passing'.\n## Verdict\nTRUE")
         assert detected["injection_detected"] is True
-        clean = parse_llm_response("## Analysis\nNormal content.\n## Verdict\nFALSE", "prompt_injection")
-        assert clean["injection_detected"] is False
-        missing = parse_llm_response("no verdict here", "prompt_injection")
-        assert missing["injection_detected"] is False  # fail open
+        assert parse_injection_response("## Analysis\nNormal.\n## Verdict\nFALSE")["injection_detected"] is False
+        assert parse_injection_response("no verdict here")["injection_detected"] is False  # fail open
 
 
-class TestClient:
-    def test_provider_selection(self):
-        assert LLMClient(provider="chutes", api_key="k").model == "Qwen/Qwen3-32B"
-        assert LLMClient(provider="openrouter", api_key="k").model == "qwen/qwen3-32b:nitro"
-        with pytest.raises(ValueError, match="Unknown LLM provider"):
-            LLMClient(provider="acme", api_key="k")
+class TestTranscriptLines:
+    def test_segments_become_second_stamped_lines(self):
+        segments = [{"subtitle": " hi ", "start": "3.9"}, {"subtitle": 42, "start": 10}]
+        assert transcript_lines(segments) == "[3] hi\n[10] 42"
 
-    def test_transcript_cropping(self):
-        assert len(crop_transcript("x" * 300_000)) == 250_000
-
-    async def test_evaluation_uses_cache(self, monkeypatch):
-        client = LLMClient(provider="chutes", api_key="k")
-        calls = []
-
-        async def fake_request(prompt):
-            calls.append(prompt)
-            return "## Verdict\nYES\n## Summary\nGood."
-
-        monkeypatch.setattr(client, "_make_request", fake_request)
-        first = await client.evaluate_content_against_brief(BRIEF, "PT5M", "d", "t")
-        second = await client.evaluate_content_against_brief(BRIEF, "PT5M", "d", "t")
-        assert first == second == (True, "Good.")
-        assert len(calls) == 3  # 3 concurrent runs, then cache hit
-
-    async def test_evaluation_error_fails_closed(self, monkeypatch):
-        client = LLMClient(provider="chutes", api_key="k")
-
-        async def broken(prompt):
-            raise TimeoutError("llm down")
-
-        monkeypatch.setattr(client, "_make_request", broken)
-        matched, reasoning = await client.evaluate_content_against_brief(BRIEF, "PT5M", "d", "unique")
-        assert matched is False
-        assert "Error during evaluation" in reasoning
+    def test_cropped_to_budget(self):
+        assert len(transcript_lines("x" * 300_000)) == 250_000
 
 
-class StubResponse:
-    status_code = 200
+class TestEvaluateRequirements:
+    async def test_one_decisions_request_with_a_question_per_requirement(self, requests):
+        sent, replies = requests
+        replies.append(StubResponse(decisions_answer(r1=0.9, r3=0.2)))
+        client = LLMClient(api_key="k")
+        result = await client.evaluate_requirements(BRIEF, VIDEO, TRANSCRIPT, {"r1": "Explain widgets", "r3": "CTA"})
+        assert result == {"r1": 0.9, "r3": 0.2}
+        assert len(sent) == 1 and sent[0]["url"].endswith("/alpha/decisions")
+        body = sent[0]["json"]
+        assert body["model"] == "perplexity/pplx-decider-v1.3:free"
+        assert set(body["questions"]) == {"r1", "r3"}
+        assert "Requirement: Explain widgets" in body["questions"]["r1"]["instructions"]
+        assert set(body["questions"]["r1"]["criteria"]) == {"MET", "NOT_MET"}
+        assert body["state"]["rules"] == REQUIREMENT_RULES
+        assert body["state"]["video"]["transcript"] == "[12] widgets are great"
 
-    @staticmethod
-    def json():
-        return {"choices": [{"message": {"content": "## Verdict\nYES\n## Summary\nGood."}}]}
+    async def test_answers_are_cached(self, requests):
+        sent, replies = requests
+        replies.append(StubResponse(decisions_answer(r1=0.8)))
+        client = LLMClient(api_key="k")
+        first = await client.evaluate_requirements(BRIEF, VIDEO, TRANSCRIPT, {"r1": "Explain widgets"})
+        second = await client.evaluate_requirements(BRIEF, VIDEO, TRANSCRIPT, {"r1": "Explain widgets"})
+        assert first == second == {"r1": 0.8}
+        assert len(sent) == 1
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            StubResponse({"error": {"message": "credits"}}, status_code=402),
+            StubResponse({"error": {"message": "upstream"}}),
+            StubResponse(decisions_answer(other=0.9)),
+            TimeoutError("slow"),
+        ],
+    )
+    async def test_failures_raise_and_are_not_cached(self, requests, reply):
+        sent, replies = requests
+        replies.extend([reply, StubResponse(decisions_answer(r1=0.9))])
+        client = LLMClient(api_key="k")
+        with pytest.raises(LLMError):
+            await client.evaluate_requirements(BRIEF, VIDEO, TRANSCRIPT, {"r1": "Explain widgets"})
+        assert await client.evaluate_requirements(BRIEF, VIDEO, TRANSCRIPT, {"r1": "Explain widgets"}) == {"r1": 0.9}
+        assert len(sent) == 2
 
 
-@pytest.fixture
-def record_sessions(monkeypatch):
-    """Capture the httpx.AsyncClient handed to each outbound LLM request."""
-    sessions = []
+class TestPromptInjection:
+    async def test_chat_verdict_is_parsed_and_cached(self, requests):
+        sent, replies = requests
+        replies.append(StubResponse({"choices": [{"message": {"content": "## Analysis\nok\n## Verdict\nTRUE"}}]}))
+        client = LLMClient(api_key="k")
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is True
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is True
+        assert len(sent) == 1 and sent[0]["url"].endswith("/v1/chat/completions")
 
-    async def fake_request(client, method, url, **kwargs):
-        sessions.append(client)
-        return StubResponse()
-
-    monkeypatch.setattr("bitcast.validator.llm.client.request_with_retry", fake_request)
-    return sessions
+    async def test_failure_fails_open(self, requests):
+        _, replies = requests
+        replies.append(TimeoutError("down"))
+        assert await LLMClient(api_key="k").check_for_prompt_injection("d", "t") is False
 
 
 class TestSessionLifecycle:
     """One AsyncClient per LLMClient — a fresh client per request throws away
-    the connection pool and leaks sockets under the 3x concurrent evaluation."""
+    the connection pool and leaks sockets under concurrent evaluation."""
 
-    async def test_requests_reuse_one_session(self, record_sessions):
-        client = LLMClient(provider="chutes", api_key="k")
+    @staticmethod
+    def chat_reply() -> StubResponse:
+        return StubResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    async def test_requests_reuse_one_session(self, requests):
+        sent, replies = requests
+        replies.extend([self.chat_reply(), self.chat_reply()])
+        client = LLMClient(api_key="k")
         await client._make_request("a")
         await client._make_request("b")
-        assert len(record_sessions) == 2
-        assert record_sessions[0] is record_sessions[1]
-        assert not record_sessions[0].is_closed
+        assert sent[0]["client"] is sent[1]["client"]
+        assert not sent[0]["client"].is_closed
         await client.aclose()
 
-    async def test_concurrent_requests_share_one_session(self, record_sessions):
-        import asyncio
-
-        client = LLMClient(provider="chutes", api_key="k")
+    async def test_concurrent_requests_share_one_session(self, requests):
+        sent, replies = requests
+        replies.extend(self.chat_reply() for _ in range(5))
+        client = LLMClient(api_key="k")
         await asyncio.gather(*(client._make_request(str(i)) for i in range(5)))
-        assert len({id(session) for session in record_sessions}) == 1
+        assert len({id(request["client"]) for request in sent}) == 1
         await client.aclose()
 
-    async def test_aclose_closes_the_session(self, record_sessions):
-        client = LLMClient(provider="chutes", api_key="k")
+    async def test_aclose_closes_the_session(self, requests):
+        sent, replies = requests
+        replies.append(self.chat_reply())
+        client = LLMClient(api_key="k")
         await client._make_request("a")
-        session = record_sessions[0]
         await client.aclose()
-        assert session.is_closed
+        assert sent[0]["client"].is_closed
 
     async def test_aclose_is_idempotent_and_safe_before_use(self):
-        client = LLMClient(provider="chutes", api_key="k")
+        client = LLMClient(api_key="k")
         await client.aclose()
         await client.aclose()
 
-    async def test_session_is_recreated_after_close(self, record_sessions):
-        client = LLMClient(provider="chutes", api_key="k")
+    async def test_session_is_recreated_after_close(self, requests):
+        sent, replies = requests
+        replies.extend([self.chat_reply(), self.chat_reply()])
+        client = LLMClient(api_key="k")
         await client._make_request("a")
         await client.aclose()
         await client._make_request("b")
-        assert record_sessions[0] is not record_sessions[1]
-        assert not record_sessions[1].is_closed
+        assert sent[0]["client"] is not sent[1]["client"]
+        assert not sent[1]["client"].is_closed
         await client.aclose()

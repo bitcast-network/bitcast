@@ -95,11 +95,11 @@ class RewardOrchestrator:
                 results[uid] = result
                 await self._publish_safe(result)
 
-            score_matrix = self._aggregate_scores(results, briefs)
+            score_matrix, full_score_matrix = self._aggregate_scores(results, briefs)
             for evaluator in self.evaluators:
                 evaluator.reset_cycle_state()
 
-            targets = await self._calculate_emission_targets(score_matrix, briefs)
+            targets = await self._calculate_emission_targets(score_matrix, full_score_matrix, briefs)
             rewards, stats_list, pre_weights, post_weights = self._distribute(targets, results, briefs, uids)
             await self._publish_corrections_safe(results, pre_weights, post_weights, briefs)
 
@@ -199,16 +199,25 @@ class RewardOrchestrator:
     # --- Aggregate and convert ------------------------------------------------
 
     @staticmethod
-    def _aggregate_scores(results: dict[int, EvaluationResult], briefs: list[dict]) -> ScoreMatrix:
-        """Sum per-account USD scores into a miners x briefs matrix (row order = uids order)."""
-        matrix = ScoreMatrix.empty(len(results), len(briefs))
-        for miner_idx, result in enumerate(results.values()):
-            for brief_idx, brief in enumerate(briefs):
-                total = sum(account.scores.get(brief["id"], 0.0) for account in result.account_results.values())
-                matrix.matrix[miner_idx, brief_idx] = total
-        return matrix
+    def _aggregate_scores(results: dict[int, EvaluationResult], briefs: list[dict]) -> tuple[ScoreMatrix, ScoreMatrix]:
+        """Sum per-account USD scores into miners x briefs matrices (row order = uids order).
 
-    async def _calculate_emission_targets(self, score_matrix: ScoreMatrix, briefs: list[dict]) -> list[EmissionTarget]:
+        Returns the earned (compliance-scaled) matrix and the full-compliance matrix.
+        """
+        earned = ScoreMatrix.empty(len(results), len(briefs))
+        full = ScoreMatrix.empty(len(results), len(briefs))
+        for miner_idx, result in enumerate(results.values()):
+            accounts = result.account_results.values()
+            for brief_idx, brief in enumerate(briefs):
+                earned.matrix[miner_idx, brief_idx] = sum(account.scores.get(brief["id"], 0.0) for account in accounts)
+                full.matrix[miner_idx, brief_idx] = sum(
+                    account.full_scores.get(brief["id"], 0.0) for account in accounts
+                )
+        return earned, full
+
+    async def _calculate_emission_targets(
+        self, score_matrix: ScoreMatrix, full_score_matrix: ScoreMatrix, briefs: list[dict]
+    ) -> list[EmissionTarget]:
         """Convert USD scores to weights as fractions of the daily emission budget."""
         usd_matrix = score_matrix.matrix
         # A pricing failure must never zero the cycle (2026-09-30 incident: a
@@ -218,13 +227,18 @@ class RewardOrchestrator:
         # outer handler burns the run and the failure is visible, instead of
         # silently paying everyone zero.
         total_daily_usd = await self.pricing.get_total_daily_usd(allow_stale=True)
-        raw_weights = usd_matrix / total_daily_usd if total_daily_usd > 0 else np.zeros_like(usd_matrix)
+        if total_daily_usd > 0:
+            raw_weights = usd_matrix / total_daily_usd
+            full_weights = full_score_matrix.matrix / total_daily_usd
+        else:
+            raw_weights = full_weights = np.zeros_like(usd_matrix)
 
         return [
             EmissionTarget(
                 brief_id=brief["id"],
                 usd_target=float(usd_matrix[:, brief_idx].sum()),
                 per_miner_weights=raw_weights[:, brief_idx].tolist(),
+                full_per_miner_weights=full_weights[:, brief_idx].tolist(),
                 brief_format=brief.get("format", "dedicated"),
                 boost_factor=brief.get("boost", 1.0),
             )
@@ -241,11 +255,14 @@ class RewardOrchestrator:
         uids: list[int],
     ) -> tuple[np.ndarray, list[dict], np.ndarray, np.ndarray]:
         pre_weights = np.zeros((len(uids), len(targets)), dtype=np.float64)
+        full_weights = np.zeros_like(pre_weights)
         for brief_idx, target in enumerate(targets):
             weights = target.per_miner_weights[: len(uids)]
             pre_weights[: len(weights), brief_idx] = weights
+            full = target.full_per_miner_weights[: len(uids)]
+            full_weights[: len(full), brief_idx] = full
 
-        post_weights = scaler.apply_emission_constraints(pre_weights, briefs)
+        post_weights = scaler.apply_emission_constraints(pre_weights, full_weights, briefs)
         rewards = scaler.sum_to_final_rewards(post_weights, uids)
         rewards = scaler.allocate_subnet_treasury(rewards, uids)
 

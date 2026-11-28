@@ -96,7 +96,7 @@ class TestEmissionConstraints:
     def test_per_brief_cap_and_global_normalize(self):
         matrix = np.array([[0.5, 0.9], [0.7, 0.3]])
         briefs = [{"id": "a", "cap": 0.6}, {"id": "b"}]
-        result = scaler.apply_emission_constraints(matrix, briefs)
+        result = scaler.apply_emission_constraints(matrix, matrix, briefs)
         # col a capped 1.2 -> 0.6, col b capped 1.2 -> 1.0, total 1.6 -> 1.0
         assert result[:, 0].sum() == pytest.approx(0.6 / 1.6)
         assert result[:, 1].sum() == pytest.approx(1.0 / 1.6)
@@ -105,7 +105,13 @@ class TestEmissionConstraints:
     def test_below_budget_left_unscaled(self):
         matrix = np.array([[0.1, 0.2], [0.05, 0.1]])
         briefs = [{"id": "a"}, {"id": "b"}]
-        assert np.allclose(scaler.apply_emission_constraints(matrix, briefs), matrix)
+        assert np.allclose(scaler.apply_emission_constraints(matrix, matrix, briefs), matrix)
+
+    def test_factors_come_from_full_compliance(self):
+        full = np.array([[0.6], [0.6]])  # column 1.2 capped at 0.6 -> factor 0.5
+        earned = np.array([[0.6], [0.3]])  # miner 2 earned half
+        result = scaler.apply_emission_constraints(earned, full, [{"id": "a", "cap": 0.6}])
+        assert result[:, 0] == pytest.approx([0.3, 0.15])  # miner 1 keeps its full-compliance share
 
     def test_burn_uid_absorbs_remainder(self):
         rewards = scaler.sum_to_final_rewards(np.array([[0.2], [0.3]]), [0, 7])

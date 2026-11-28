@@ -329,28 +329,30 @@ class TestBriefMetrics:
 
 
 class TestVideoLimits:
-    def make_video(self, published, usd):
+    def make_video(self, published, usd, full=None):
         return {
             "matching_brief_ids": ["b1"],
             "details": {"publishedAt": published},
-            "brief_metrics": {"b1": {"usd_target": usd}},
+            "brief_metrics": {"b1": {"usd_target": usd, "full_usd_target": usd if full is None else full}},
         }
 
     def test_fifo_keeps_oldest(self):
         videos = {
-            "new": self.make_video("2026-07-05T00:00:00Z", 5.0),
+            "new": self.make_video("2026-07-05T00:00:00Z", 5.0, full=8.0),
             "old": self.make_video("2026-07-01T00:00:00Z", 10.0),
         }
-        scores = {"b1": 15.0}
-        scoring.apply_video_limits([{"id": "b1", "max_count": 1}], videos, scores)
+        scores, full_scores = {"b1": 15.0}, {"b1": 18.0}
+        scoring.apply_video_limits([{"id": "b1", "max_count": 1}], videos, scores, full_scores)
         assert videos["old"]["brief_metrics"]["b1"]["usd_target"] == 10.0
         assert videos["new"]["brief_metrics"]["b1"]["usd_target"] == 0.0
         assert videos["new"]["brief_metrics"]["b1"]["limitation_status"] == "limited_fifo"
         assert videos["new"]["brief_metrics"]["b1"]["weight"] == 0.0
         assert scores["b1"] == 10.0
+        assert full_scores["b1"] == 10.0
+        assert videos["new"]["brief_metrics"]["b1"]["full_usd_target"] == 0.0
 
     def test_no_limit_leaves_everything(self):
         videos = {"v": self.make_video("2026-07-01T00:00:00Z", 5.0)}
-        scores = {"b1": 5.0}
-        scoring.apply_video_limits([{"id": "b1"}], videos, scores)
+        scores, full_scores = {"b1": 5.0}, {"b1": 5.0}
+        scoring.apply_video_limits([{"id": "b1"}], videos, scores, full_scores)
         assert scores["b1"] == 5.0

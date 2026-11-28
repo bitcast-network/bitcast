@@ -13,10 +13,14 @@ DAILY_BUDGET_USD = 3600.0
 
 
 class StubEvaluator(PlatformEvaluator):
-    """Scores every non-burn miner a fixed USD amount on brief-1."""
+    """Scores every non-burn miner a fixed full-compliance USD amount on brief-1.
 
-    def __init__(self, usd_per_miner: float = 360.0):
+    ``compliance`` maps uid -> share earned (default 1.0).
+    """
+
+    def __init__(self, usd_per_miner: float = 360.0, compliance: dict[int, float] | None = None):
         self.usd_per_miner = usd_per_miner
+        self.compliance = compliance or {}
         self.batch_calls: list[tuple[int, int]] = []
 
     def platform_name(self) -> str:
@@ -26,12 +30,15 @@ class StubEvaluator(PlatformEvaluator):
         return response.is_valid and response.has_tokens
 
     async def evaluate_accounts(self, response, briefs, metagraph_info) -> EvaluationResult:
-        account = AccountResult(account_id="account_1", scores={"brief-1": self.usd_per_miner})
+        earned = self.usd_per_miner * self.compliance.get(response.uid, 1.0)
+        account = AccountResult(
+            account_id="account_1", scores={"brief-1": earned}, full_scores={"brief-1": self.usd_per_miner}
+        )
         return EvaluationResult(
             uid=response.uid,
             platform="youtube",
             account_results={"account_1": account},
-            aggregated_scores={"brief-1": self.usd_per_miner},
+            aggregated_scores={"brief-1": earned},
         )
 
 
@@ -40,7 +47,9 @@ class BatchingEvaluator(StubEvaluator):
 
     async def evaluate_token_batch(self, uid, tokens, offset, briefs, metagraph_info) -> EvaluationResult:
         self.batch_calls.append((offset, len(tokens)))
-        account = AccountResult(account_id=f"account_{offset + 1}", scores={"brief-1": 10.0})
+        account = AccountResult(
+            account_id=f"account_{offset + 1}", scores={"brief-1": 10.0}, full_scores={"brief-1": 10.0}
+        )
         return EvaluationResult(
             uid=uid,
             platform="youtube",
@@ -88,6 +97,7 @@ class VideoMetricsEvaluator(StubEvaluator):
             account_id="account_1",
             videos={"video-1": {"brief_metrics": {"brief-1": {"usd_target": self.usd_per_miner}}}},
             scores={"brief-1": self.usd_per_miner},
+            full_scores={"brief-1": self.usd_per_miner},
         )
         return EvaluationResult(
             uid=response.uid,
@@ -267,6 +277,19 @@ async def test_per_brief_cap_limits_column(active_briefs):
     rewards, _ = await orchestrator.calculate_rewards(make_validator(), [0, 1], active_briefs)
     assert rewards[1] == pytest.approx(0.25)
     assert rewards[0] == pytest.approx(0.75)
+
+
+async def test_compliance_deduction_on_capped_brief_burns_instead_of_redistributing(active_briefs):
+    # Two miners each earn the whole daily budget at full compliance on a brief capped at 0.5,
+    # so each is scaled to 0.25. Miner 2 earns only 40% of it: its deduction must go to burn,
+    # not raise miner 1 above its full-compliance share.
+    active_briefs[0]["cap"] = 0.5
+    evaluator = StubEvaluator(usd_per_miner=DAILY_BUDGET_USD, compliance={2: 0.4})
+    orchestrator = RewardOrchestrator([evaluator], StubPricing())
+    rewards, _ = await orchestrator.calculate_rewards(make_validator(num_uids=3), [0, 1, 2], active_briefs)
+    assert rewards[1] == pytest.approx(0.25)
+    assert rewards[2] == pytest.approx(0.1)
+    assert rewards[0] == pytest.approx(0.65)
 
 
 def test_weight_corrections_scaling_factors():

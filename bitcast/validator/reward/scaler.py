@@ -191,29 +191,35 @@ def get_period_averages(
 # --- Emission constraints and final reward vector ----------------------------
 
 
-def apply_emission_constraints(weights_matrix: np.ndarray, briefs: list[dict]) -> np.ndarray:
+def apply_emission_constraints(
+    weights_matrix: np.ndarray, full_weights_matrix: np.ndarray, briefs: list[dict]
+) -> np.ndarray:
     """Cap each brief column at its ``cap`` and the grand total at 1.0.
+
+    The scaling factors are sized from ``full_weights_matrix`` (what full
+    compliance would have earned) and applied to ``weights_matrix`` (what was
+    earned), so a compliance deduction is never redistributed to other miners:
+    it stays unallocated and the burn UID absorbs it.
 
     Order matters: per-brief caps first, then the (currently zero) global
     floor, then normalize down if the total exceeds the full emission budget.
     Totals below 1.0 are left as-is — the burn UID absorbs the remainder.
     """
-    result = weights_matrix.copy()
-
+    brief_factors = np.ones(len(briefs), dtype=np.float64)
     for brief_idx, brief in enumerate(briefs):
         brief_cap = brief.get("cap", 1.0)
-        brief_sum = result[:, brief_idx].sum()
+        brief_sum = full_weights_matrix[:, brief_idx].sum()
         if brief_sum > brief_cap:
-            result[:, brief_idx] *= brief_cap / brief_sum
+            brief_factors[brief_idx] = brief_cap / brief_sum
 
-    total = result.sum()
+    total = (full_weights_matrix * brief_factors).sum()
+    global_factor = 1.0
     if 0 < total < YT_MIN_EMISSIONS:
-        result *= YT_MIN_EMISSIONS / total
-        total = result.sum()
-
+        global_factor = YT_MIN_EMISSIONS / total
+        total *= global_factor
     if total > 1.0:
-        result /= total
-    return result
+        global_factor /= total
+    return weights_matrix * brief_factors * global_factor
 
 
 def sum_to_final_rewards(weights_matrix: np.ndarray, uids: list[int]) -> np.ndarray:

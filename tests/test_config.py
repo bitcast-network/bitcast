@@ -33,10 +33,10 @@ class TestDerivedEndpoints:
 
 class TestFlatCompatSurface:
     def test_flat_kwargs_route_to_their_group(self):
-        settings = Settings(sentry_dsn="https://x@y/1", eco_mode=False, llm_provider="OpenRouter")
+        settings = Settings(sentry_dsn="https://x@y/1", eco_mode=False, openrouter_api_key="or-key")
         assert settings.observability.sentry_dsn == "https://x@y/1"
         assert settings.features.eco_mode is False
-        assert settings.keys.llm_provider == "openrouter"  # lowercased by validator
+        assert settings.keys.openrouter_api_key == "or-key"
 
     def test_flat_properties_delegate_to_groups(self):
         settings = Settings(bitcast_api_url="https://api.example", data_client_url="http://data.example")
