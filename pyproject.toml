@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitcast"
-version = "2.1.0"
+version = "2.1.1"
 description = "Bitcast SN93 — Decentralized Creator Economy"
 requires-python = ">=3.12"
 dependencies = [
@@ -15,7 +15,8 @@ dependencies = [
     "httpx>=0.27.0",
     "numpy>=1.26",
     "python-dotenv>=1.0",
-    "sentry-sdk>=2.0",
+    # 3.0 drops init(send_default_pii=...), which bitcast/sentry.py passes: a 3.x image crashes at startup.
+    "sentry-sdk>=2.0,<3",
 ]
 
 [project.optional-dependencies]

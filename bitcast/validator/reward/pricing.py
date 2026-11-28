@@ -15,13 +15,17 @@ import time
 import bittensor as bt
 import httpx
 
-from bitcast.config import BLOCKS_PER_DAY, MINER_EMISSION_SHARE, NETUID, PRICE_CACHE_TTL
+from bitcast.config import BLOCKS_PER_DAY, NETUID, PRICE_CACHE_TTL
 from bitcast.http import request_with_retry
 
 COINGECKO_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price?ids=bitcast&vs_currencies=usd"
 # Secondary price source: CoinPaprika mirrors the same pair keyless.
 COINPAPRIKA_SEARCH_URL = "https://api.coinpaprika.com/v1/search?q=bitcast&c=coins&limit=5"
 FALLBACK_MECH_EMISSION_RATIO = 0.85
+# SubnetEmissionWeights: [burn, recycle, owner, validator, miner] in u64 parts of one; any gamma
+# shares to other subnets make up the rest.
+EMISSION_WEIGHT_ONE = 2**64 - 1
+MINER_SLOT = 4
 # Stale-beyond-this a cached price is still usable for weighting, but the
 # caller is told so it can decide (publication refuses stale, weighting does
 # not — a mildly stale price is far better than aborting the cycle).
@@ -116,7 +120,11 @@ class PricingService:
         raise PricingUnavailableError("No alpha price source responded and no cached price exists")
 
     def get_total_daily_miner_alpha(self) -> float:
-        """Alpha emitted to miners per day: block emission x miner share x mechanism split."""
+        """Alpha emitted to miners per day: block emission x miner share x mechanism split.
+
+        The miner share is the miner slot of the subnet's ``SubnetEmissionWeights``, which the
+        owner sets (burn, recycle and gamma shares to other subnets come out of it).
+        """
         cached = self._cached("emissions")
         if cached is not None:
             return cached
@@ -133,7 +141,18 @@ class PricingService:
         else:
             emission_ratio = FALLBACK_MECH_EMISSION_RATIO
 
-        return self._store("emissions", daily_alpha * MINER_EMISSION_SHARE * emission_ratio)
+        return self._store("emissions", daily_alpha * self._miner_emission_share() * emission_ratio)
+
+    def _miner_emission_share(self) -> float:
+        """The subnet's miner slot as a fraction of its whole emission."""
+        weights = self.subtensor.query_subtensor("SubnetEmissionWeights", params=[self.netuid])
+        parts = getattr(weights, "value", weights)
+        if not isinstance(parts, list) or len(parts) != MINER_SLOT + 1:
+            raise ConnectionError(f"Subnet {self.netuid} emission weights unavailable")
+        miner_parts = int(parts[MINER_SLOT])
+        if not 0 < miner_parts <= EMISSION_WEIGHT_ONE:
+            raise ConnectionError(f"Subnet {self.netuid} miner emission slot is {miner_parts}")
+        return miner_parts / EMISSION_WEIGHT_ONE
 
     async def get_total_daily_usd(self, *, allow_stale: bool = False) -> float:
         """USD value of the daily miner emission budget."""
