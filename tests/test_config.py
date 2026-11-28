@@ -60,7 +60,6 @@ class TestConsensusConstants:
     def test_pinned_values(self):
         assert CONSENSUS.netuid == 93
         assert CONSENSUS.burn_uid == 0
-        assert CONSENSUS.miner_emission_share == 0.41
         assert CONSENSUS.yt_scaling_factor_dedicated == 1800
         assert CONSENSUS.yt_scaling_factor_ad_read == 400
         assert CONSENSUS.yt_scaling_factor_product_placement == 200

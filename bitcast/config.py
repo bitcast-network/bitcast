@@ -45,7 +45,6 @@ class ConsensusParams(BaseModel):
     burn_uid: int = 0
     subnet_treasury_uid: int = 106
     subnet_treasury_percentage: float = 0.0
-    miner_emission_share: float = 0.41
     blocks_per_day: float = 7200.0
 
     # --- Validator loop ---
@@ -101,7 +100,6 @@ NETUID = CONSENSUS.netuid
 BURN_UID = CONSENSUS.burn_uid
 SUBNET_TREASURY_UID = CONSENSUS.subnet_treasury_uid
 SUBNET_TREASURY_PERCENTAGE = CONSENSUS.subnet_treasury_percentage
-MINER_EMISSION_SHARE = CONSENSUS.miner_emission_share
 BLOCKS_PER_DAY = CONSENSUS.blocks_per_day
 
 VALIDATOR_WAIT = CONSENSUS.validator_wait
