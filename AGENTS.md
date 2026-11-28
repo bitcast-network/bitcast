@@ -29,7 +29,7 @@ Independent explorer view: [taostats.io/subnets/93](https://taostats.io/subnets/
 
 - **Language**: Python 3.12+ (`requires-python = ">=3.12"`; CI and the Docker image both use 3.12)
 - **Framework**: Bittensor SDK 10.5.0 (subnet protocol)
-- **LLM**: Chutes / OpenRouter (Qwen3-32B) for reward scoring
+- **LLM**: OpenRouter only — `perplexity/pplx-decider-v1.3:free` (decisions API) judges brief requirements; Qwen3-32B chat for the optional prompt-injection check
 - **Database**: MySQL (via bitcast-api)
 - **Monitoring**: Sentry SDK (errors) + Grafana Loki (log aggregation)
 
@@ -78,7 +78,7 @@ bitcast/
 │   ├── forward.py      # One validator step; runs the reward cycle
 │   ├── telemetry.py    # Per-miner score/EMA/weight telemetry (numeric only)
 │   ├── weights.py      # Weight normalization & on-chain submission
-│   ├── llm/            # client.py (chutes/openrouter), prompts.py (verbatim v1)
+│   ├── llm/            # client.py (OpenRouter decisions + chat), prompts.py (rules, injection)
 │   ├── reward/         # models.py, orchestrator.py, pricing.py, scaler.py
 │   └── youtube/        # api.py, brief_matcher.py, cache.py, evaluator.py,
 │                       # scoring.py, timestamps.py

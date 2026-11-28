@@ -37,7 +37,8 @@ class AccountResult(BaseModel):
     account_id: str
     platform_data: dict[str, Any] = {}
     videos: dict[str, Any] = {}
-    scores: dict[str, float] = {}  # brief_id -> USD score
+    scores: dict[str, float] = {}  # brief_id -> earned USD score (compliance-scaled)
+    full_scores: dict[str, float] = {}  # brief_id -> USD score at full compliance
     performance_stats: dict[str, Any] = {}
     success: bool = True
     error_message: str = ""
@@ -47,6 +48,7 @@ class AccountResult(BaseModel):
         return cls(
             account_id=account_id,
             scores={brief["id"]: 0.0 for brief in briefs},
+            full_scores={brief["id"]: 0.0 for brief in briefs},
             success=False,
             error_message=message,
         )
@@ -96,10 +98,15 @@ class ScoreMatrix(BaseModel):
 
 
 class EmissionTarget(BaseModel):
-    """Per-brief USD target and the weights each miner earned toward it."""
+    """Per-brief USD target and the weights each miner earned toward it.
+
+    ``full_per_miner_weights`` is what full compliance would have earned; emission
+    constraints are sized from it so compliance deductions burn.
+    """
 
     brief_id: str
     usd_target: float
     per_miner_weights: list[float]
+    full_per_miner_weights: list[float]
     brief_format: str = "dedicated"
     boost_factor: float = 1.0

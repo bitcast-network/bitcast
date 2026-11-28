@@ -10,7 +10,7 @@ Three layers, matching the bitcast-x-v2 pattern:
   pydantic-settings ``BaseSettings``. Env var names are unchanged from the
   old codebase (the ``.env`` surface is frozen).
 * ``Settings`` aggregate — composes the groups plus ``CONSENSUS``. Flat
-  backward-compat properties (``settings.chutes_api_key``, …) delegate to the
+  backward-compat properties (``settings.openrouter_api_key``, …) delegate to the
   groups so consumers keep working during the migration.
 
 No import-time side effects beyond ``load_dotenv()``: call ``get_settings()``
@@ -85,7 +85,11 @@ class ConsensusParams(BaseModel):
     yt_min_channel_retention: int = 10  # average view percentage
 
     transcript_max_retry: int = 10
-    transcript_max_length: int = 250_000  # chars fed to the LLM
+    transcript_max_length: int = 250_000  # chars fed to the requirements model
+    # Brief requirements are judged by an OpenRouter decisions model; a requirement
+    # counts as met when P(MET) reaches the threshold.
+    requirement_model: str = "perplexity/pplx-decider-v1.3:free"
+    requirement_met_threshold: float = 0.75
 
     # --- Cache TTLs ---
     youtube_search_cache_ttl: int = 12 * 60 * 60
@@ -134,6 +138,8 @@ YT_MIN_MINS_WATCHED = CONSENSUS.yt_min_mins_watched
 YT_MIN_CHANNEL_RETENTION = CONSENSUS.yt_min_channel_retention
 TRANSCRIPT_MAX_RETRY = CONSENSUS.transcript_max_retry
 TRANSCRIPT_MAX_LENGTH = CONSENSUS.transcript_max_length
+REQUIREMENT_MODEL = CONSENSUS.requirement_model
+REQUIREMENT_MET_THRESHOLD = CONSENSUS.requirement_met_threshold
 
 YOUTUBE_SEARCH_CACHE_TTL = CONSENSUS.youtube_search_cache_ttl
 LLM_CACHE_TTL = CONSENSUS.llm_cache_ttl
@@ -175,20 +181,13 @@ class EndpointSettings(BaseSettings):
 
 
 class ApiKeySettings(BaseSettings):
-    """API keys and provider selection."""
+    """API keys."""
 
     model_config = SettingsConfigDict(extra="ignore", populate_by_name=True)
 
     rapid_api_key: str | None = Field(default=None, alias="RAPID_API_KEY")
-    chutes_api_key: str | None = Field(default=None, alias="CHUTES_API_KEY")
     openrouter_api_key: str | None = Field(default=None, alias="OPENROUTER_API_KEY")
     bitcast_api_key: str | None = Field(default=None, alias="BITCAST_API_KEY")
-    llm_provider: str = Field(default="chutes", alias="LLM_PROVIDER")  # "chutes" | "openrouter"
-
-    @field_validator("llm_provider", mode="before")
-    @classmethod
-    def _lowercase(cls, v: object) -> object:
-        return v.lower() if isinstance(v, str) else v
 
 
 class MinerSettings(BaseSettings):
@@ -240,7 +239,7 @@ class Settings(BaseModel):
     """Aggregate settings — typed groups plus frozen consensus constants.
 
     Flat backward-compat properties delegate to the groups so existing
-    ``settings.chutes_api_key`` style access keeps working. A ``before``
+    ``settings.openrouter_api_key`` style access keeps working. A ``before``
     validator routes flat constructor kwargs (``Settings(sentry_dsn=…)``) to the
     right group so existing call sites and tests are unchanged.
     """
@@ -272,20 +271,12 @@ class Settings(BaseModel):
         return self.keys.rapid_api_key
 
     @property
-    def chutes_api_key(self) -> str | None:
-        return self.keys.chutes_api_key
-
-    @property
     def openrouter_api_key(self) -> str | None:
         return self.keys.openrouter_api_key
 
     @property
     def bitcast_api_key(self) -> str | None:
         return self.keys.bitcast_api_key
-
-    @property
-    def llm_provider(self) -> str:
-        return self.keys.llm_provider
 
     @property
     def token_source(self) -> str:
@@ -369,10 +360,8 @@ _FLAT_FIELD_TO_GROUP: dict[str, str] = {
     "mechid": "endpoints",
     "briefs_endpoint_override": "endpoints",
     "rapid_api_key": "keys",
-    "chutes_api_key": "keys",
     "openrouter_api_key": "keys",
     "bitcast_api_key": "keys",
-    "llm_provider": "keys",
     "token_source": "miner",
     "secrets_dir": "miner",
     "sentry_dsn": "observability",

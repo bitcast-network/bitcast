@@ -20,7 +20,13 @@ from bitcast.validator.reward.models import AccountResult, EvaluationResult, Min
 from bitcast.validator.reward.orchestrator import PlatformEvaluator
 from bitcast.validator.youtube import scoring
 from bitcast.validator.youtube.api import YouTubeClient, get_video_transcript
-from bitcast.validator.youtube.brief_matcher import PRESCREEN_FAILED, LLMMatcher, match_briefs, prescreen_briefs
+from bitcast.validator.youtube.brief_matcher import (
+    PRESCREEN_FAILED,
+    LLMMatcher,
+    match_briefs,
+    prescreen_briefs,
+    select_briefs,
+)
 from bitcast.validator.youtube.cache import CycleState, HistoricalVideoRegistry, SearchCache
 from bitcast.validator.youtube.timestamps import parse_timestamp
 
@@ -109,13 +115,17 @@ class YouTubeEvaluator(PlatformEvaluator):
                 "channel_checks": channel_checks,
             },
             scores={brief["id"]: 0.0 for brief in briefs},
+            full_scores={brief["id"]: 0.0 for brief in briefs},
         )
 
         if vet_passed or not get_settings().eco_mode:
-            videos, scores = await self._process_videos(client, session, raw_channel_id, channel_analytics, briefs)
+            videos, scores, full_scores = await self._process_videos(
+                client, session, raw_channel_id, channel_analytics, briefs
+            )
             account.videos = videos
             if vet_passed:  # a failed channel keeps its video data but earns nothing
                 account.scores = scores
+                account.full_scores = full_scores
 
         account.performance_stats = {
             "data_api_calls": client.data_api_calls,
@@ -131,7 +141,8 @@ class YouTubeEvaluator(PlatformEvaluator):
         channel_id: str,
         channel_analytics: dict,
         briefs: list[dict],
-    ) -> tuple[dict, dict[str, float]]:
+    ) -> tuple[dict, dict[str, float], dict[str, float]]:
+        """Evaluate a channel's videos; returns entries, earned USD and full-compliance USD per brief."""
         settings = get_settings()
         is_ypp = bool(channel_analytics.get("ypp", False))
         video_ids = await client.get_all_uploads(YT_LOOKBACK)
@@ -144,6 +155,7 @@ class YouTubeEvaluator(PlatformEvaluator):
         video_data_map = await client.get_video_data_batch(video_ids, DISCRETE_MODE)
         videos: dict[str, dict] = {}
         scores: dict[str, float] = {brief["id"]: 0.0 for brief in briefs}
+        full_scores: dict[str, float] = {brief["id"]: 0.0 for brief in briefs}
 
         # Videos within one channel are independent, so they run concurrently
         # under a bounded semaphore. Channels themselves stay sequential, which
@@ -168,13 +180,14 @@ class YouTubeEvaluator(PlatformEvaluator):
                     briefs,
                     is_ypp,
                     scores,
+                    full_scores,
                 )
 
         for video_id, entry in await asyncio.gather(*(process(vid) for vid in pending)):
             videos[video_id] = entry
 
-        scoring.apply_video_limits(briefs, videos, scores)
-        return videos, scores
+        scoring.apply_video_limits(briefs, videos, scores, full_scores)
+        return videos, scores, full_scores
 
     async def _process_single_video(
         self,
@@ -187,6 +200,7 @@ class YouTubeEvaluator(PlatformEvaluator):
         briefs: list[dict],
         is_ypp: bool,
         scores: dict[str, float],
+        full_scores: dict[str, float],
     ) -> dict:
         entry: dict = {
             "details": video_data,
@@ -198,7 +212,7 @@ class YouTubeEvaluator(PlatformEvaluator):
             "analytics": await client.get_video_analytics(video_id, is_ypp),
         }
         # vet_video returns pure boolean gates; the evaluator then enriches the
-        # same dict with per-brief prescreen flags and LLM reasoning strings.
+        # same dict with per-brief prescreen flags, compliance and feedback.
         decision: dict[str, Any] = scoring.vet_video(video_data, briefs)
         decision["evaluated_brief_ids"] = [brief["id"] for brief in briefs]
         entry["decision_details"] = decision
@@ -225,13 +239,12 @@ class YouTubeEvaluator(PlatformEvaluator):
             decision["video_vet_result"] = False
             return entry
 
-        matches, llm_verdicts, reasonings = await match_briefs(self.llm, briefs, eligible, video_data, transcript)
-        decision["brief_reasonings"] = reasonings
-        decision["contentAgainstBriefCheck"] = llm_verdicts
-        matching_brief_ids = [brief["id"] for brief, matched in zip(briefs, matches, strict=True) if matched]
-        entry["matches_brief"] = bool(matching_brief_ids)
-        entry["matching_brief_ids"] = matching_brief_ids
-        if not matching_brief_ids:
+        results = await match_briefs(self.llm, briefs, eligible, video_data, transcript)
+        decision["brief_reasonings"] = [result.reasoning for result in results]
+        decision["contentAgainstBriefCheck"] = [result.compliance > 0 for result in results]
+        decision["brief_compliance"] = [result.compliance for result in results]
+        matched = [(brief, result) for brief, result in zip(briefs, results, strict=True) if result.compliance > 0]
+        if not matched:
             return entry
 
         score_info = await scoring.calculate_video_score(
@@ -248,16 +261,27 @@ class YouTubeEvaluator(PlatformEvaluator):
             video_id, is_ypp, published.date() if published else today - timedelta(days=YT_LOOKBACK), today
         )
 
-        brief_metrics: dict[str, dict] = {}
-        for brief in briefs:
-            if brief["id"] not in matching_brief_ids:
-                continue
+        # Score every matched brief, then pay the best-paying regular brief plus
+        # every product placement. The published usd_target is the earned amount;
+        # full_usd_target is what full compliance would have earned.
+        candidates: dict[str, dict] = {}
+        for brief, result in matched:
             metrics = scoring.calculate_brief_metrics(
                 score_info["curve_input_day1"], score_info["curve_input_day2"], brief
             )
-            brief_metrics[brief["id"]] = metrics
-            scores[brief["id"]] += metrics["usd_target"]
-        entry["brief_metrics"] = brief_metrics
+            metrics["full_usd_target"] = metrics["usd_target"]
+            metrics["compliance"] = result.compliance
+            metrics["usd_target"] = metrics["full_usd_target"] * result.compliance
+            candidates[brief["id"]] = metrics
+        matching_brief_ids = select_briefs(
+            [brief for brief, _ in matched], {brief_id: m["usd_target"] for brief_id, m in candidates.items()}
+        )
+        entry["matches_brief"] = True
+        entry["matching_brief_ids"] = matching_brief_ids
+        entry["brief_metrics"] = {brief_id: candidates[brief_id] for brief_id in matching_brief_ids}
+        for brief_id in matching_brief_ids:
+            scores[brief_id] += candidates[brief_id]["usd_target"]
+            full_scores[brief_id] += candidates[brief_id]["full_usd_target"]
 
         self.cycle_state.mark_video_scored(video_id)
         if self.history is not None:

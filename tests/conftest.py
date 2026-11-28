@@ -15,34 +15,49 @@ def today():
 
 @pytest.fixture
 def briefs(today):
-    """Two active briefs relative to the real clock (evaluator paths use now())."""
+    """Two active briefs relative to the real clock (evaluator paths use now()), shaped like the validator feed."""
     start = (today - timedelta(days=7)).isoformat()
     end = (today + timedelta(days=7)).isoformat()
     return [
-        {"id": "brief-1", "brief": "Make a video about widgets.", "start_date": start, "end_date": end, "weight": 5},
+        {
+            "id": "brief-1",
+            "brief": "Make a video about widgets.",
+            "start_date": start,
+            "end_date": end,
+            "format": "dedicated",
+            "requirements": [{"text": "The video is about widgets", "mandatory": True}],
+        },
         {
             "id": "brief-2",
             "brief": "Mention gadgets.",
             "start_date": start,
             "end_date": end,
-            "weight": 1,
             "format": "ad-read",
+            "requirements": [{"text": "Mention: gadgets", "mandatory": True}],
         },
     ]
 
 
 class FakeLLM:
-    """Deterministic LLM stub: matches briefs whose id is in ``matching_ids``."""
+    """Deterministic requirements stub.
 
-    def __init__(self, matching_ids=("brief-1",), injection=False):
+    Every requirement of a brief in ``matching_ids`` gets P(MET) 1.0, others 0.0;
+    ``p_met`` overrides single requirements by text.
+    """
+
+    def __init__(self, matching_ids=("brief-1",), injection=False, p_met=None, error=None):
         self.matching_ids = set(matching_ids)
         self.injection = injection
+        self.p_met = p_met or {}
+        self.error = error
         self.calls = 0
 
-    async def evaluate_content_against_brief(self, brief, duration, description, transcript):
+    async def evaluate_requirements(self, brief, video_data, transcript, requirements):
         self.calls += 1
-        matched = brief["id"] in self.matching_ids
-        return matched, "matched" if matched else "not matched"
+        if self.error is not None:
+            raise self.error
+        default = 1.0 if brief["id"] in self.matching_ids else 0.0
+        return {qid: self.p_met.get(text, default) for qid, text in requirements.items()}
 
     async def check_for_prompt_injection(self, description, transcript):
         return self.injection

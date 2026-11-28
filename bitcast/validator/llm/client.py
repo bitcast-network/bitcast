@@ -1,12 +1,13 @@
-"""Unified async LLM client over the OpenRouter and Chute providers.
+"""Async OpenRouter client: brief requirements via the decisions API, injection audits via chat.
 
-Both providers speak the OpenAI chat-completions dialect; only the endpoint,
-model name and headers differ. Brief evaluations run three times concurrently
-and pass if ANY run passes — this blunts false negatives from LLM
-nondeterminism. Responses are markdown parsed by ``## Verdict`` section.
+Brief requirements are judged by one decisions request per (video, brief): the
+request carries the brief, the grading rules and the video evidence, with one
+MET/NOT_MET choice question per model-judged requirement. The answer is
+P(MET) for each requirement; the caller applies the consensus threshold.
 """
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from typing import Any, Protocol
@@ -14,25 +15,19 @@ from typing import Any, Protocol
 import bittensor as bt
 import httpx
 
-from bitcast.config import LLM_CACHE_TTL, TRANSCRIPT_MAX_LENGTH, get_settings
+from bitcast.config import LLM_CACHE_TTL, REQUIREMENT_MODEL, TRANSCRIPT_MAX_LENGTH, get_settings
 from bitcast.http import request_with_retry
 from bitcast.utils.cache import JsonlCache, TTLCache
-from bitcast.validator.llm.prompts import build_injection_prompt, generate_brief_evaluation_prompt
+from bitcast.validator.llm.prompts import REQUIREMENT_RULES, build_injection_prompt
 
-PROVIDERS: dict[str, dict] = {
-    "chutes": {
-        "url": "https://llm.chutes.ai/v1/chat/completions",
-        "model": "Qwen/Qwen3-32B",
-        "extra_headers": {},
-    },
-    "openrouter": {
-        "url": "https://openrouter.ai/api/v1/chat/completions",
-        "model": "qwen/qwen3-32b:nitro",
-        "extra_headers": {"HTTP-Referer": "https://bitcast.ai", "X-Title": "Bitcast Validator"},
-    },
+OPENROUTER_URL = "https://openrouter.ai/api"
+CHAT_MODEL = "qwen/qwen3-32b:nitro"
+EXTRA_HEADERS = {"HTTP-Referer": "https://bitcast.ai", "X-Title": "Bitcast Validator"}
+REQUIREMENT_CRITERIA = {
+    "MET": "Clear evidence meets the requirement under the rules.",
+    "NOT_MET": "Evidence is missing, too vague, contradicted, or only in the description for a content requirement.",
 }
 
-_EVALUATION_RUNS = 3
 _MAX_TOKENS = 4096
 _REQUEST_TIMEOUT = 90.0
 
@@ -45,67 +40,56 @@ class _Cache(Protocol):
 
 
 class LLMError(Exception):
-    """An LLM request failed after retries."""
+    """An OpenRouter request failed after retries or returned an unusable answer."""
 
 
-def crop_transcript(transcript: list | str) -> str:
-    """Stringify and truncate a transcript to the model input budget."""
-    return str(transcript)[:TRANSCRIPT_MAX_LENGTH]
+def transcript_lines(transcript: list | str) -> str:
+    """Render a transcript as ``[start seconds] text`` lines, cropped to the input budget."""
+    if isinstance(transcript, list):
+        lines = []
+        for segment in transcript:
+            if not isinstance(segment, dict):
+                continue
+            try:
+                start = int(float(segment.get("start", 0)))
+            except (TypeError, ValueError):
+                start = 0
+            lines.append(f"[{start}] {str(segment.get('subtitle', segment.get('text', ''))).strip()}")
+        text = "\n".join(lines)
+    else:
+        text = str(transcript)
+    return text[:TRANSCRIPT_MAX_LENGTH]
 
 
-def parse_llm_response(text: str, response_type: str = "brief_evaluation") -> dict:
-    """Extract the verdict and reasoning from a markdown LLM response.
-
-    Missing verdicts fail closed: NO for brief evaluations, FALSE (no
-    injection) for injection checks.
-    """
-    if response_type == "prompt_injection":
-        verdict = re.search(r"## Verdict\s*\n\s*(TRUE|FALSE)", text, re.IGNORECASE)
-        if verdict is None:
-            bt.logging.warning("Injection response had no parseable verdict; assuming no injection.")
-        analysis = re.search(r"## Analysis\s*\n\s*(.*?)(?:\n##|\n```|$)", text, re.DOTALL | re.IGNORECASE)
-        return {
-            "injection_detected": verdict.group(1).upper() == "TRUE" if verdict else False,
-            "reasoning": analysis.group(1).strip() if analysis else (text.strip() or "No reasoning provided"),
-        }
-
-    verdict = re.search(r"## Verdict\s*\n\s*(YES|NO)", text, re.IGNORECASE)
-    summary = re.search(r"## Summary\s*\n\s*(.*?)(?:\n##|\n```|$)", text, re.DOTALL | re.IGNORECASE)
+def parse_injection_response(text: str) -> dict:
+    """Extract the injection verdict; a missing verdict fails open (no injection)."""
+    verdict = re.search(r"## Verdict\s*\n\s*(TRUE|FALSE)", text, re.IGNORECASE)
+    if verdict is None:
+        bt.logging.warning("Injection response had no parseable verdict; assuming no injection.")
+    analysis = re.search(r"## Analysis\s*\n\s*(.*?)(?:\n##|\n```|$)", text, re.DOTALL | re.IGNORECASE)
     return {
-        "meets_brief": verdict.group(1).upper() == "YES" if verdict else False,
-        "reasoning": summary.group(1).strip() if summary else "Unable to parse response",
+        "injection_detected": verdict.group(1).upper() == "TRUE" if verdict else False,
+        "reasoning": analysis.group(1).strip() if analysis else (text.strip() or "No reasoning provided"),
     }
 
 
 class LLMClient:
-    """Async chat-completions client bound to one provider (chutes/openrouter)."""
+    """OpenRouter client with one pooled session and an optional response cache."""
 
-    def __init__(
-        self,
-        provider: str | None = None,
-        api_key: str | None = None,
-        cache_path: Path | None = None,
-    ) -> None:
+    def __init__(self, api_key: str | None = None, cache_path: Path | None = None) -> None:
         settings = get_settings()
-        self.provider = (provider or settings.llm_provider).lower()
-        if self.provider not in PROVIDERS:
-            raise ValueError(f"Unknown LLM provider: {self.provider}")
-        self._config = PROVIDERS[self.provider]
-        self.api_key = api_key or (
-            settings.chutes_api_key if self.provider == "chutes" else settings.openrouter_api_key
-        )
-        self.model = self._config["model"]
+        self.api_key = api_key or settings.openrouter_api_key
         self.request_count = 0
-        self._caching_enabled = not settings.disable_llm_caching
+        cache: _Cache | None = None
         # When cache_path is provided we persist to a JSONL file (validator in
         # prod on EFS); otherwise we keep the cache in-memory only (tests,
         # ephemeral use). JSONL is NFS-safe — no SQLite/WAL coordination.
-        cache: _Cache | None = None
-        if self._caching_enabled:
-            if cache_path is not None:
-                cache = JsonlCache(cache_path, ttl=LLM_CACHE_TTL, sliding=True)
-            else:
-                cache = TTLCache(ttl=LLM_CACHE_TTL, sliding=True)
+        if not settings.disable_llm_caching:
+            cache = (
+                JsonlCache(cache_path, ttl=LLM_CACHE_TTL, sliding=True)
+                if cache_path is not None
+                else TTLCache(ttl=LLM_CACHE_TTL, sliding=True)
+            )
         self._cache: _Cache | None = cache
         # One pooled session for the client's lifetime. Created lazily on the
         # first request so construction stays sync and loop-independent.
@@ -138,61 +122,86 @@ class LLMClient:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.aclose()
 
+    async def _post(self, path: str, payload: dict) -> dict:
+        """POST to OpenRouter with retries; returns the JSON body or raises LLMError."""
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", **EXTRA_HEADERS}
+        self.request_count += 1
+        try:
+            response = await request_with_retry(
+                await self._get_session(),
+                "POST",
+                f"{OPENROUTER_URL}{path}",
+                json=payload,
+                headers=headers,
+                timeout=_REQUEST_TIMEOUT,
+                label=f"openrouter {path}",
+            )
+        except (TimeoutError, httpx.HTTPError) as err:
+            raise LLMError(f"OpenRouter {path} unreachable: {err!r}") from err
+        if response.status_code >= 400:
+            raise LLMError(f"OpenRouter {path} returned {response.status_code}: {response.text[:300]}")
+        data = response.json()
+        if "error" in data:
+            raise LLMError(f"OpenRouter {path} error: {str(data['error'])[:300]}")
+        return data
+
     async def _make_request(self, prompt: str) -> str:
-        """One chat completion; returns the message content. Retried via request_with_retry."""
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            **self._config["extra_headers"],
-        }
+        """One chat completion; returns the message content."""
         payload = {
-            "model": self.model,
+            "model": CHAT_MODEL,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0,
             "max_tokens": _MAX_TOKENS,
         }
-        self.request_count += 1
-        response = await request_with_retry(
-            await self._get_session(),
-            "POST",
-            self._config["url"],
-            json=payload,
-            headers=headers,
-            timeout=_REQUEST_TIMEOUT,
-            label=f"{self.provider} chat",
-        )
-        if response.status_code >= 400:
-            raise LLMError(f"{self.provider} returned {response.status_code}: {response.text[:300]}")
-        data = response.json()
+        data = await self._post("/v1/chat/completions", payload)
         return data["choices"][0]["message"]["content"]
 
-    async def evaluate_content_against_brief(
-        self, brief: dict, duration: str, description: str, transcript: list | str
-    ) -> tuple[bool, str]:
-        """Decide whether a video fully satisfies a brief.
+    async def evaluate_requirements(
+        self, brief: dict, video_data: dict, transcript: list | str, requirements: dict[str, str]
+    ) -> dict[str, float]:
+        """P(MET) for each requirement in ``requirements`` (question id -> requirement text).
 
-        Runs three concurrent evaluations and passes if any run passes.
-        Returns ``(meets_brief, reasoning)``; failures return ``(False, error)``.
+        Raises:
+            LLMError: The request failed or the answer is missing a question.
+                Failures are never cached, so the next cycle retries.
         """
-        prompt = generate_brief_evaluation_prompt(brief, duration, description, crop_transcript(transcript))
+        payload = {
+            "model": REQUIREMENT_MODEL,
+            "state": {
+                "campaign_brief": brief.get("brief", ""),
+                "rules": REQUIREMENT_RULES,
+                "video": {
+                    "title": video_data.get("title", ""),
+                    "duration": video_data.get("duration", ""),
+                    "description": video_data.get("description", ""),
+                    "transcript": transcript_lines(transcript),
+                },
+            },
+            "questions": {
+                question_id: {
+                    "type": "choice",
+                    "instructions": f"Following `rules`, does this video meet this campaign brief requirement? "
+                    f"Requirement: {text}",
+                    "criteria": REQUIREMENT_CRITERIA,
+                }
+                for question_id, text in requirements.items()
+            },
+        }
+        cache_key = json.dumps(payload, sort_keys=True)
         if self._cache is not None:
-            cached = self._cache.get(prompt)
+            cached = self._cache.get(cache_key)
             if cached is not None:
                 return cached
 
+        data = await self._post("/alpha/decisions", payload)
         try:
-            responses = await asyncio.gather(*(self._make_request(prompt) for _ in range(_EVALUATION_RUNS)))
-        except (TimeoutError, LLMError, httpx.HTTPError) as err:
-            return False, f"Error during evaluation: {err}"
-
-        results = [parse_llm_response(response) for response in responses]
-        meets_brief = any(result["meets_brief"] for result in results)
-        reasoning = next((r["reasoning"] for r in results if r["meets_brief"]), results[0]["reasoning"])
-        bt.logging.info(f"Brief {brief.get('id')}: {'✅ matched' if meets_brief else '❌ not matched'}")
+            p_met = {qid: float(data["answers"][qid]["probabilities"]["MET"]) for qid in requirements}
+        except (KeyError, TypeError, ValueError) as err:
+            raise LLMError(f"Decisions answer missing a requirement: {err!r}") from err
 
         if self._cache is not None:
-            self._cache.set(prompt, (meets_brief, reasoning))
-        return meets_brief, reasoning
+            self._cache.set(cache_key, p_met)
+        return p_met
 
     async def check_for_prompt_injection(self, description: str, transcript: list | str) -> bool:
         """Audit creator content for evaluation-manipulation attempts.
@@ -200,7 +209,7 @@ class LLMClient:
         Fails open (returns False) on errors, matching v1 behaviour. Cached by
         the tokenless template so the random delimiter doesn't bust the cache.
         """
-        prompt, template = build_injection_prompt(description, crop_transcript(transcript))
+        prompt, template = build_injection_prompt(description, transcript_lines(transcript))
         if self._cache is not None:
             cached = self._cache.get(template)
             if cached is not None:
@@ -208,11 +217,11 @@ class LLMClient:
 
         try:
             response = await self._make_request(prompt)
-        except (TimeoutError, LLMError, httpx.HTTPError) as err:
+        except LLMError as err:
             bt.logging.warning(f"Prompt-injection check failed ({err}); treating as clean.")
             return False
 
-        detected = parse_llm_response(response, "prompt_injection")["injection_detected"]
+        detected = parse_injection_response(response)["injection_detected"]
         if self._cache is not None:
             self._cache.set(template, detected)
         return detected

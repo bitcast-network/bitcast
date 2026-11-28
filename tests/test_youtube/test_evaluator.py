@@ -8,6 +8,8 @@ from bitcast.validator.reward.models import MinerResponse
 from bitcast.validator.youtube import evaluator as evaluator_module
 from bitcast.validator.youtube.evaluator import YouTubeEvaluator
 
+from ..conftest import FakeLLM
+
 NOW = datetime.now(UTC)
 
 
@@ -121,6 +123,51 @@ async def test_full_account_evaluation_scores_matched_brief(patched_youtube, bri
     assert account.videos["vid1"]["matching_brief_ids"] == ["brief-1"]
     assert result.aggregated_scores["brief-1"] > 0
     assert result.aggregated_scores["brief-2"] == 0.0
+
+
+class TestCompliance:
+    """Briefs shaped like the validator feed (no ``weight``); compliance scales and selects."""
+
+    @staticmethod
+    def with_optional(brief):
+        brief["requirements"] = [*brief["requirements"], {"text": "Highlight: speed"}, {"text": "Highlight: price"}]
+        return brief
+
+    async def test_earned_target_is_full_target_scaled_by_compliance(self, patched_youtube, briefs):
+        self.with_optional(briefs[0])
+        llm = FakeLLM(matching_ids={"brief-1"}, p_met={"Highlight: price": 0.1})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        account = result.account_results["account_1"]
+        video = account.videos["vid1"]
+        metrics = video["brief_metrics"]["brief-1"]
+        assert metrics["full_usd_target"] > 0
+        assert metrics["usd_target"] == pytest.approx(metrics["full_usd_target"] * 0.5)
+        assert account.scores["brief-1"] == pytest.approx(metrics["usd_target"])
+        assert account.full_scores["brief-1"] == pytest.approx(metrics["full_usd_target"])
+        assert (
+            video["decision_details"]["brief_reasonings"][0] == "Earning 50% of full payout. Not met: Highlight: price"
+        )
+
+    async def test_higher_compliant_reward_wins_over_feed_order(self, patched_youtube, briefs):
+        briefs[1]["format"] = "dedicated"  # same full reward as brief-1
+        self.with_optional(briefs[0])  # brief-1 is first in the feed but only half compliant
+        llm = FakeLLM(matching_ids={"brief-1", "brief-2"}, p_met={"Highlight: price": 0.0})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        video = result.account_results["account_1"].videos["vid1"]
+        assert video["decision_details"]["brief_compliance"] == [0.5, 1.0]
+        assert video["matching_brief_ids"] == ["brief-2"]
+        assert result.aggregated_scores["brief-1"] == 0.0
+
+    async def test_mandatory_miss_is_unmatched(self, patched_youtube, briefs):
+        llm = FakeLLM(matching_ids={"brief-1"}, p_met={"The video is about widgets": 0.2})
+        result = await YouTubeEvaluator(llm=llm).evaluate_accounts(MinerResponse(uid=5, tokens=["t"]), briefs, {})
+
+        video = result.account_results["account_1"].videos["vid1"]
+        assert video["matches_brief"] is False
+        assert video["decision_details"]["contentAgainstBriefCheck"] == [False, False]
+        assert result.aggregated_scores == {"brief-1": 0.0, "brief-2": 0.0}
 
 
 class TestAllowedChannels:
