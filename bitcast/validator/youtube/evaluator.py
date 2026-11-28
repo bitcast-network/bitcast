@@ -187,6 +187,7 @@ class YouTubeEvaluator(PlatformEvaluator):
             videos[video_id] = entry
 
         scoring.apply_video_limits(briefs, videos, scores, full_scores)
+        scoring.add_unpaid_baseline(briefs, videos, full_scores)
         return videos, scores, full_scores
 
     async def _process_single_video(
@@ -267,24 +268,19 @@ class YouTubeEvaluator(PlatformEvaluator):
             candidates[brief["id"]] = metrics
 
         # Pay the best-earning regular brief plus every product placement. A video that
-        # was evaluated but earns nothing still counts its full-compliance reward toward
-        # brief caps (for the briefs it would have been paid for), so a 0% result burns
-        # like any other deduction instead of enlarging other miners' shares.
+        # was evaluated but earns nothing keeps its full-compliance metrics for the briefs
+        # it would have been paid for; add_unpaid_baseline counts them toward brief caps
+        # (within max_count), so a 0% result burns like any other deduction.
+        self.cycle_state.mark_video_scored(video_id)
         earning = [brief for brief, result in evaluated if result.compliance > 0]
-        if earning:
-            paid_ids = select_briefs(earning, {brief["id"]: candidates[brief["id"]]["usd_target"] for brief in earning})
-            baseline_ids = paid_ids
-        else:
-            paid_ids = []
-            baseline_ids = select_briefs(
+        if not earning:
+            unpaid_ids = select_briefs(
                 [brief for brief, _ in evaluated],
                 {brief_id: metrics["full_usd_target"] for brief_id, metrics in candidates.items()},
             )
-        for brief_id in baseline_ids:
-            full_scores[brief_id] += candidates[brief_id]["full_usd_target"]
-        self.cycle_state.mark_video_scored(video_id)
-        if not paid_ids:
+            entry["unpaid_brief_metrics"] = {brief_id: candidates[brief_id] for brief_id in unpaid_ids}
             return entry
+        paid_ids = select_briefs(earning, {brief["id"]: candidates[brief["id"]]["usd_target"] for brief in earning})
 
         # Reporting-only companion series; never merged into daily_analytics,
         # which is the scoring input.
@@ -298,6 +294,7 @@ class YouTubeEvaluator(PlatformEvaluator):
         entry["brief_metrics"] = {brief_id: candidates[brief_id] for brief_id in paid_ids}
         for brief_id in paid_ids:
             scores[brief_id] += candidates[brief_id]["usd_target"]
+            full_scores[brief_id] += candidates[brief_id]["full_usd_target"]
         if self.history is not None:
             self.history.record_match(video_id, channel_id, paid_ids[0])
         return entry

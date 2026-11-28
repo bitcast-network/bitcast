@@ -185,26 +185,28 @@ class TestCompliance:
 
 
 class TestCapBaseline:
-    """Evaluator -> orchestrator: an evaluated 0% video burns its share of a capped brief."""
+    """Evaluator -> orchestrator: evaluated 0% videos burn their share of a capped brief."""
 
-    async def test_zero_compliance_video_still_sizes_the_cap(self, monkeypatch, briefs):
-        videos = (f"vid{n}" for n in range(10))
+    @staticmethod
+    async def rewards(monkeypatch, brief, uploads_per_miner):
+        """Run a full cycle; miner n's channel uploads ``uploads_per_miner[n]``; titles containing 'good' comply."""
+        uploads = iter(uploads_per_miner)
 
-        class OneVideoPerAccount(FakeYouTubeClient):
+        class ScriptedChannel(FakeYouTubeClient):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                self.video_id = next(videos)
+                self.video_ids = next(uploads)
 
             async def get_all_uploads(self, max_age_days):
-                return [self.video_id]
+                return list(self.video_ids)
 
             async def get_video_data_batch(self, video_ids, discrete_mode=True):
                 data = (await super().get_video_data_batch(["vid1"]))["vid1"]
-                return {self.video_id: {**data, "title": self.video_id}}
+                return {video_id: {**data, "title": video_id} for video_id in video_ids}
 
-        class CompliantOnlyForVid0:
+        class CompliantWhenGood:
             async def evaluate_requirements(self, brief, video_data, transcript, requirements):
-                return dict.fromkeys(requirements, 1.0 if video_data["title"] == "vid0" else 0.0)
+                return dict.fromkeys(requirements, 1.0 if "good" in video_data["title"] else 0.0)
 
             async def check_for_prompt_injection(self, description, transcript):
                 return False
@@ -219,17 +221,28 @@ class TestCapBaseline:
         async def fake_transcript(video_id, session):
             return [{"start": 0, "dur": 5, "text": "widgets are great"}]
 
-        monkeypatch.setattr(evaluator_module, "YouTubeClient", OneVideoPerAccount)
+        monkeypatch.setattr(evaluator_module, "YouTubeClient", ScriptedChannel)
         monkeypatch.setattr(evaluator_module, "get_video_transcript", fake_transcript)
-        brief = {**briefs[0], "cap": 0.5}
-        orchestrator = RewardOrchestrator([YouTubeEvaluator(llm=CompliantOnlyForVid0())], TinyBudget())
+        orchestrator = RewardOrchestrator([YouTubeEvaluator(llm=CompliantWhenGood())], TinyBudget())
+        uids = list(range(len(uploads_per_miner) + 1))
+        rewards, _ = await orchestrator.calculate_rewards(make_validator(num_uids=len(uids)), uids, [brief])
+        return rewards
 
-        rewards, _ = await orchestrator.calculate_rewards(make_validator(num_uids=3), [0, 1, 2], [brief])
-
-        # Equal full rewards: uid 1 (vid0, 100%) keeps half the cap; uid 2 (vid1, 0%) burns its half.
+    async def test_zero_compliance_video_still_sizes_the_cap(self, monkeypatch, briefs):
+        rewards = await self.rewards(monkeypatch, {**briefs[0], "cap": 0.5}, [["good"], ["bad"]])
+        # Equal full rewards: uid 1 (100%) keeps half the cap; uid 2 (0%) burns its half.
         assert rewards[1] == pytest.approx(0.25)
         assert rewards[2] == 0.0
         assert rewards[0] == pytest.approx(0.75)
+
+    async def test_excess_zero_compliance_videos_respect_max_count(self, monkeypatch, briefs):
+        brief = {**briefs[0], "cap": 0.5, "max_count": 1}
+        spam = ["good-a"] + [f"bad-a{n}" for n in range(5)]
+        rewards = await self.rewards(monkeypatch, brief, [spam, ["good-b"]])
+        # Each channel counts at most one video toward the cap, so the 0% extras dilute nobody.
+        assert rewards[1] == pytest.approx(0.25)
+        assert rewards[2] == pytest.approx(0.25)
+        assert rewards[0] == pytest.approx(0.5)
 
 
 class TestAllowedChannels:

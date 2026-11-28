@@ -356,3 +356,40 @@ class TestVideoLimits:
         scores, full_scores = {"b1": 5.0}, {"b1": 5.0}
         scoring.apply_video_limits([{"id": "b1"}], videos, scores, full_scores)
         assert scores["b1"] == 5.0
+
+
+class TestUnpaidBaseline:
+    @staticmethod
+    def unpaid(published, full):
+        return {"details": {"publishedAt": published}, "unpaid_brief_metrics": {"b1": {"full_usd_target": full}}}
+
+    @staticmethod
+    def paid(published, full):
+        return {
+            "matching_brief_ids": ["b1"],
+            "details": {"publishedAt": published},
+            "brief_metrics": {"b1": {"usd_target": full, "full_usd_target": full}},
+        }
+
+    def test_excess_unpaid_videos_never_exceed_max_count(self):
+        videos = {"good": self.paid("2026-07-10T00:00:00Z", 10.0)}
+        videos.update({f"bad{n}": self.unpaid(f"2026-07-{n + 1:02d}T00:00:00Z", 10.0) for n in range(100)})
+        full_scores = {"b1": 10.0}  # the paid video, as the evaluator adds it
+        scoring.add_unpaid_baseline([{"id": "b1", "max_count": 1}], videos, full_scores)
+        assert full_scores["b1"] == 10.0
+
+    def test_free_slots_take_the_oldest_unpaid_videos(self):
+        videos = {
+            "good": self.paid("2026-07-10T00:00:00Z", 10.0),
+            "old": self.unpaid("2026-07-01T00:00:00Z", 3.0),
+            "new": self.unpaid("2026-07-05T00:00:00Z", 7.0),
+        }
+        full_scores = {"b1": 10.0}
+        scoring.add_unpaid_baseline([{"id": "b1", "max_count": 2}], videos, full_scores)
+        assert full_scores["b1"] == 13.0
+
+    def test_without_max_count_every_unpaid_video_counts(self):
+        videos = {"a": self.unpaid("2026-07-01T00:00:00Z", 3.0), "b": self.unpaid("2026-07-02T00:00:00Z", 4.0)}
+        full_scores = {"b1": 0.0}
+        scoring.add_unpaid_baseline([{"id": "b1"}], videos, full_scores)
+        assert full_scores["b1"] == 7.0

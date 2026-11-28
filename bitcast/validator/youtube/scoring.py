@@ -246,3 +246,28 @@ def apply_video_limits(
             metrics["weight"] = 0.0
             metrics["limitation_status"] = "limited_fifo"
             bt.logging.info(f"FIFO limit: zeroed video {video_id} for brief {brief['id']}")
+
+
+def add_unpaid_baseline(briefs: list[dict], videos: dict[str, dict], full_scores: dict[str, float]) -> None:
+    """Count evaluated 0% videos' full-compliance rewards in ``full_scores``, within ``max_count``.
+
+    Brief caps are sized from ``full_scores``, so an unpaid video's share burns instead of
+    going to other miners. Each brief counts at most ``max_count`` videos per channel: the
+    paid ones left after the FIFO limit first, then the oldest unpaid ones.
+    """
+    for brief in briefs:
+        unpaid = sorted(
+            (video for video in videos.values() if brief["id"] in video.get("unpaid_brief_metrics", {})),
+            key=lambda video: video.get("details", {}).get("publishedAt", ""),
+        )
+        max_count = brief.get("max_count")
+        if max_count is not None:
+            paid = sum(
+                1
+                for video in videos.values()
+                if brief["id"] in video.get("matching_brief_ids", [])
+                and video.get("brief_metrics", {}).get(brief["id"], {}).get("usd_target", 0) > 0
+            )
+            unpaid = unpaid[: max(0, int(max_count) - paid)]
+        for video in unpaid:
+            full_scores[brief["id"]] += video["unpaid_brief_metrics"][brief["id"]]["full_usd_target"]
