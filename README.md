@@ -18,7 +18,8 @@ Analytics API, score videos in USD terms, and convert those scores into on-chain
   OpenRouter decisions request per video and brief (`perplexity/pplx-decider-v1.3:free`, met at
   P(MET) ≥ 0.75). A video earns 0 if it misses a mandatory requirement, otherwise its full reward
   times the weighted share of optional requirements met. Brief caps are sized from full-compliance
-  rewards, so deductions burn rather than move to other miners. When a video matches several
+  rewards, including evaluated 0% videos within the brief's `max_count` per channel, so deductions
+  burn rather than move to other miners. When a video matches several
   regular briefs it is paid for the one with the highest earned reward. Active briefs without
   `requirements` are skipped.
 - **Validator 3.0.0 requires `OPENROUTER_API_KEY`.** The Chutes provider, `CHUTES_API_KEY` and
