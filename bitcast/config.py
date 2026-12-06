@@ -87,8 +87,10 @@ class ConsensusParams(BaseModel):
     transcript_max_retry: int = 10
     transcript_max_length: int = 250_000  # chars fed to the requirements model
     # Brief requirements are judged by an OpenRouter decisions model; a requirement
-    # counts as met when P(MET) reaches the threshold.
-    requirement_model: str = "perplexity/pplx-decider-v1.3:free"
+    # counts as met when P(MET) reaches the threshold. Decider v1.2 is the paid route:
+    # OpenRouter serves v1.3 only on its free route, announced to end about 2026-12-10
+    # (without `:free` v1.3 returns 404), and a failed request leaves every brief unevaluated.
+    requirement_model: str = "perplexity/pplx-decider-v1.2"
     requirement_met_threshold: float = 0.75
 
     # --- Cache TTLs ---
