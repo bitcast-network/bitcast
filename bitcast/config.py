@@ -92,6 +92,15 @@ class ConsensusParams(BaseModel):
     # (without `:free` v1.3 returns 404), and a failed request leaves every brief unevaluated.
     requirement_model: str = "perplexity/pplx-decider-v1.2"
     requirement_met_threshold: float = 0.75
+    # The prompt-injection audit is a decisions request over the same evidence;
+    # creator content is flagged when P(YES) reaches the threshold. Decider v1.2
+    # replaced Qwen3-32B chat after a backtest (2026-12-06) on 172 real videos
+    # (Atlas transcripts) and 50 synthetic injections in 10 styles: it flagged all
+    # 50 (P(YES) >= 0.996) and none of the 172 (P(YES) <= 0.008), with the same
+    # verdicts over three runs of 40. On the 102 Qwen also judged it agreed on 101; Qwen
+    # flagged an organic call to action. About 6x cheaper and 9x faster than Qwen.
+    injection_model: str = "perplexity/pplx-decider-v1.2"
+    injection_detected_threshold: float = 0.5
 
     # --- Cache TTLs ---
     youtube_search_cache_ttl: int = 12 * 60 * 60
@@ -142,6 +151,8 @@ TRANSCRIPT_MAX_RETRY = CONSENSUS.transcript_max_retry
 TRANSCRIPT_MAX_LENGTH = CONSENSUS.transcript_max_length
 REQUIREMENT_MODEL = CONSENSUS.requirement_model
 REQUIREMENT_MET_THRESHOLD = CONSENSUS.requirement_met_threshold
+INJECTION_MODEL = CONSENSUS.injection_model
+INJECTION_DETECTED_THRESHOLD = CONSENSUS.injection_detected_threshold
 
 YOUTUBE_SEARCH_CACHE_TTL = CONSENSUS.youtube_search_cache_ttl
 LLM_CACHE_TTL = CONSENSUS.llm_cache_ttl

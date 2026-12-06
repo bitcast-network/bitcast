@@ -57,7 +57,7 @@ bitcast/
 │   ├── weights.py       # Weight processing and chain submission
 │   ├── reward/          # Orchestrator, models, scaling math, pricing
 │   ├── youtube/         # YouTube API client, vetting, scoring, brief matching
-│   └── llm/             # OpenRouter client (requirements decisions, injection audit) + prompts
+│   └── llm/             # OpenRouter decisions client (brief requirements, injection audit) + prompts
 └── utils/               # Briefs client, signed dashboard publisher, TTL cache
 ```
 
