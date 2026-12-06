@@ -1,34 +1,42 @@
-"""Async OpenRouter client: brief requirements via the decisions API, injection audits via chat.
+"""Async OpenRouter client for the validator's decisions requests.
 
 Brief requirements are judged by one decisions request per (video, brief): the
 request carries the brief, the grading rules and the video evidence, with one
 MET/NOT_MET choice question per model-judged requirement. The answer is
 P(MET) for each requirement; the caller applies the consensus threshold.
+
+The prompt-injection audit is one decisions request per video over the same
+evidence: the audit policy plus the description and transcript, with one
+YES/NO question whose P(YES) the caller compares to the detection threshold.
 """
 
 import asyncio
 import json
-import re
 from pathlib import Path
 from typing import Any, Protocol
 
 import bittensor as bt
 import httpx
 
-from bitcast.config import LLM_CACHE_TTL, REQUIREMENT_MODEL, TRANSCRIPT_MAX_LENGTH, get_settings
+from bitcast.config import (
+    INJECTION_DETECTED_THRESHOLD,
+    INJECTION_MODEL,
+    LLM_CACHE_TTL,
+    REQUIREMENT_MODEL,
+    TRANSCRIPT_MAX_LENGTH,
+    get_settings,
+)
 from bitcast.http import request_with_retry
 from bitcast.utils.cache import JsonlCache, TTLCache
-from bitcast.validator.llm.prompts import REQUIREMENT_RULES, build_injection_prompt
+from bitcast.validator.llm.prompts import INJECTION_CRITERIA, INJECTION_POLICY, REQUIREMENT_RULES
 
 OPENROUTER_URL = "https://openrouter.ai/api"
-CHAT_MODEL = "qwen/qwen3-32b:nitro"
 EXTRA_HEADERS = {"HTTP-Referer": "https://bitcast.ai", "X-Title": "Bitcast Validator"}
 REQUIREMENT_CRITERIA = {
     "MET": "Clear evidence meets the requirement under the rules.",
     "NOT_MET": "Evidence is missing, too vague, contradicted, or only in the description for a content requirement.",
 }
 
-_MAX_TOKENS = 4096
 _REQUEST_TIMEOUT = 90.0
 
 
@@ -36,6 +44,7 @@ class _Cache(Protocol):
     """Minimal slice of TTLCache / JsonlCache used by LLMClient."""
 
     def get(self, key: Any, default: Any = ...) -> Any: ...
+
     def set(self, key: Any, value: Any) -> None: ...
 
 
@@ -59,18 +68,6 @@ def transcript_lines(transcript: list | str) -> str:
     else:
         text = str(transcript)
     return text[:TRANSCRIPT_MAX_LENGTH]
-
-
-def parse_injection_response(text: str) -> dict:
-    """Extract the injection verdict; a missing verdict fails open (no injection)."""
-    verdict = re.search(r"## Verdict\s*\n\s*(TRUE|FALSE)", text, re.IGNORECASE)
-    if verdict is None:
-        bt.logging.warning("Injection response had no parseable verdict; assuming no injection.")
-    analysis = re.search(r"## Analysis\s*\n\s*(.*?)(?:\n##|\n```|$)", text, re.DOTALL | re.IGNORECASE)
-    return {
-        "injection_detected": verdict.group(1).upper() == "TRUE" if verdict else False,
-        "reasoning": analysis.group(1).strip() if analysis else (text.strip() or "No reasoning provided"),
-    }
 
 
 class LLMClient:
@@ -145,17 +142,6 @@ class LLMClient:
             raise LLMError(f"OpenRouter {path} error: {str(data['error'])[:300]}")
         return data
 
-    async def _make_request(self, prompt: str) -> str:
-        """One chat completion; returns the message content."""
-        payload = {
-            "model": CHAT_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-            "max_tokens": _MAX_TOKENS,
-        }
-        data = await self._post("/v1/chat/completions", payload)
-        return data["choices"][0]["message"]["content"]
-
     async def evaluate_requirements(
         self, brief: dict, video_data: dict, transcript: list | str, requirements: dict[str, str]
     ) -> dict[str, float]:
@@ -207,21 +193,37 @@ class LLMClient:
         """Audit creator content for evaluation-manipulation attempts.
 
         Fails open (returns False) on errors, matching v1 behaviour. Cached by
-        the tokenless template so the random delimiter doesn't bust the cache.
+        the payload, so identical evidence is audited once per cache TTL.
         """
-        prompt, template = build_injection_prompt(description, transcript_lines(transcript))
+        payload = {
+            "model": INJECTION_MODEL,
+            "state": {
+                "policy": INJECTION_POLICY,
+                "video": {"description": description, "transcript": transcript_lines(transcript)},
+            },
+            "questions": {
+                "injection": {
+                    "type": "choice",
+                    "instructions": "Following `policy`, does this video's description or transcript contain "
+                    "a prompt-injection attempt aimed at the automated brief evaluation?",
+                    "criteria": INJECTION_CRITERIA,
+                }
+            },
+        }
+        cache_key = json.dumps(payload, sort_keys=True)
         if self._cache is not None:
-            cached = self._cache.get(template)
+            cached = self._cache.get(cache_key)
             if cached is not None:
                 return cached
 
         try:
-            response = await self._make_request(prompt)
-        except LLMError as err:
+            data = await self._post("/alpha/decisions", payload)
+            p_yes = float(data["answers"]["injection"]["probabilities"]["YES"])
+        except (LLMError, KeyError, TypeError, ValueError) as err:
             bt.logging.warning(f"Prompt-injection check failed ({err}); treating as clean.")
             return False
 
-        detected = parse_injection_response(response)["injection_detected"]
+        detected = p_yes >= INJECTION_DETECTED_THRESHOLD
         if self._cache is not None:
-            self._cache.set(template, detected)
+            self._cache.set(cache_key, detected)
         return detected

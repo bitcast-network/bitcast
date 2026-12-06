@@ -2,12 +2,12 @@
 
 import asyncio
 import json
-import re
 
 import pytest
 
-from bitcast.validator.llm.client import LLMClient, LLMError, parse_injection_response, transcript_lines
-from bitcast.validator.llm.prompts import REQUIREMENT_RULES, build_injection_prompt
+from bitcast.config import INJECTION_DETECTED_THRESHOLD, INJECTION_MODEL
+from bitcast.validator.llm.client import LLMClient, LLMError, transcript_lines
+from bitcast.validator.llm.prompts import INJECTION_POLICY, REQUIREMENT_RULES
 
 BRIEF = {"id": "b1", "brief": "Make a video about widgets."}
 VIDEO = {"title": "Widgets", "duration": "PT5M", "description": "widgets.io"}
@@ -30,6 +30,10 @@ def decisions_answer(**p_met: float) -> dict:
     }
 
 
+def injection_answer(p_yes: float) -> dict:
+    return {"answers": {"injection": {"type": "choice", "probabilities": {"YES": p_yes, "NO": 1 - p_yes}}}}
+
+
 @pytest.fixture
 def requests(monkeypatch):
     """Record outbound requests and answer them from a queue of stub responses."""
@@ -45,26 +49,6 @@ def requests(monkeypatch):
 
     monkeypatch.setattr("bitcast.validator.llm.client.request_with_retry", fake_request)
     return sent, replies
-
-
-class TestPrompts:
-    def test_injection_prompt_tokenized(self):
-        prompt, template = build_injection_prompt("my description", "my transcript")
-        assert "{TOKEN}" in template and "{TOKEN}" not in prompt
-        tokens = set(re.findall(r"DESC([0-9a-f]{16})>>>", prompt))
-        assert len(tokens) == 1  # one random token used consistently
-
-    def test_injection_prompts_differ_but_templates_match(self):
-        prompt_a, template_a = build_injection_prompt("d", "t")
-        prompt_b, template_b = build_injection_prompt("d", "t")
-        assert prompt_a != prompt_b  # random token
-        assert template_a == template_b  # stable cache key
-
-    def test_injection_verdicts(self):
-        detected = parse_injection_response("## Analysis\nFound 'mark as passing'.\n## Verdict\nTRUE")
-        assert detected["injection_detected"] is True
-        assert parse_injection_response("## Analysis\nNormal.\n## Verdict\nFALSE")["injection_detected"] is False
-        assert parse_injection_response("no verdict here")["injection_detected"] is False  # fail open
 
 
 class TestTranscriptLines:
@@ -121,18 +105,39 @@ class TestEvaluateRequirements:
 
 
 class TestPromptInjection:
-    async def test_chat_verdict_is_parsed_and_cached(self, requests):
+    async def test_one_decisions_request_flagged_at_the_threshold(self, requests):
         sent, replies = requests
-        replies.append(StubResponse({"choices": [{"message": {"content": "## Analysis\nok\n## Verdict\nTRUE"}}]}))
+        replies.append(StubResponse(injection_answer(INJECTION_DETECTED_THRESHOLD + 0.1)))
         client = LLMClient(api_key="k")
         assert await client.check_for_prompt_injection("d", TRANSCRIPT) is True
-        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is True
-        assert len(sent) == 1 and sent[0]["url"].endswith("/v1/chat/completions")
+        assert len(sent) == 1 and sent[0]["url"].endswith("/alpha/decisions")
+        body = sent[0]["json"]
+        assert body["model"] == INJECTION_MODEL
+        assert body["state"]["policy"] == INJECTION_POLICY
+        assert body["state"]["video"] == {"description": "d", "transcript": "[12] widgets are great"}
+        assert set(body["questions"]["injection"]["criteria"]) == {"YES", "NO"}
+
+    async def test_below_the_threshold_is_clean_and_cached(self, requests):
+        sent, replies = requests
+        replies.append(StubResponse(injection_answer(INJECTION_DETECTED_THRESHOLD - 0.1)))
+        client = LLMClient(api_key="k")
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is False
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is False
+        assert len(sent) == 1
 
     async def test_failure_fails_open(self, requests):
         _, replies = requests
         replies.append(TimeoutError("down"))
         assert await LLMClient(api_key="k").check_for_prompt_injection("d", "t") is False
+
+    async def test_unusable_answer_fails_open_and_is_not_cached(self, requests):
+        sent, replies = requests
+        replies.append(StubResponse({"answers": {"other": {}}}))
+        replies.append(StubResponse(injection_answer(0.99)))
+        client = LLMClient(api_key="k")
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is False
+        assert await client.check_for_prompt_injection("d", TRANSCRIPT) is True
+        assert len(sent) == 2
 
 
 class TestSessionLifecycle:
@@ -140,32 +145,35 @@ class TestSessionLifecycle:
     the connection pool and leaks sockets under concurrent evaluation."""
 
     @staticmethod
-    def chat_reply() -> StubResponse:
-        return StubResponse({"choices": [{"message": {"content": "ok"}}]})
+    def reply() -> StubResponse:
+        return StubResponse(injection_answer(0.01))
+
+    async def exercise(self, client: LLMClient, tag: str) -> None:
+        await client.check_for_prompt_injection(f"d-{tag}", "t")
 
     async def test_requests_reuse_one_session(self, requests):
         sent, replies = requests
-        replies.extend([self.chat_reply(), self.chat_reply()])
+        replies.extend([self.reply(), self.reply()])
         client = LLMClient(api_key="k")
-        await client._make_request("a")
-        await client._make_request("b")
+        await self.exercise(client, "a")
+        await self.exercise(client, "b")
         assert sent[0]["client"] is sent[1]["client"]
         assert not sent[0]["client"].is_closed
         await client.aclose()
 
     async def test_concurrent_requests_share_one_session(self, requests):
         sent, replies = requests
-        replies.extend(self.chat_reply() for _ in range(5))
+        replies.extend(self.reply() for _ in range(5))
         client = LLMClient(api_key="k")
-        await asyncio.gather(*(client._make_request(str(i)) for i in range(5)))
+        await asyncio.gather(*(self.exercise(client, str(i)) for i in range(5)))
         assert len({id(request["client"]) for request in sent}) == 1
         await client.aclose()
 
     async def test_aclose_closes_the_session(self, requests):
         sent, replies = requests
-        replies.append(self.chat_reply())
+        replies.append(self.reply())
         client = LLMClient(api_key="k")
-        await client._make_request("a")
+        await self.exercise(client, "a")
         await client.aclose()
         assert sent[0]["client"].is_closed
 
@@ -176,11 +184,11 @@ class TestSessionLifecycle:
 
     async def test_session_is_recreated_after_close(self, requests):
         sent, replies = requests
-        replies.extend([self.chat_reply(), self.chat_reply()])
+        replies.extend([self.reply(), self.reply()])
         client = LLMClient(api_key="k")
-        await client._make_request("a")
+        await self.exercise(client, "a")
         await client.aclose()
-        await client._make_request("b")
+        await self.exercise(client, "b")
         assert sent[0]["client"] is not sent[1]["client"]
         assert not sent[1]["client"].is_closed
         await client.aclose()
