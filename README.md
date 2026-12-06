@@ -15,7 +15,7 @@ Analytics API, score videos in USD terms, and convert those scores into on-chain
 - **Briefs are lists of requirements** (`requirements`, set in campaign-mgmt), each `mandatory`
   or optional with a `weight`. Description-link (`description_contains`) and duration
   (`min_seconds` / `max_seconds`) requirements are checked in code; the rest are judged in one
-  OpenRouter decisions request per video and brief (`perplexity/pplx-decider-v1.3:free`, met at
+  OpenRouter decisions request per video and brief (`perplexity/pplx-decider-v1.2`, met at
   P(MET) ≥ 0.75). A video earns 0 if it misses a mandatory requirement, otherwise its full reward
   times the weighted share of optional requirements met. Brief caps are sized from full-compliance
   rewards, including evaluated 0% videos within the brief's `max_count` per channel, so deductions

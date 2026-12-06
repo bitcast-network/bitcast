@@ -85,7 +85,7 @@ class TestEvaluateRequirements:
         assert result == {"r1": 0.9, "r3": 0.2}
         assert len(sent) == 1 and sent[0]["url"].endswith("/alpha/decisions")
         body = sent[0]["json"]
-        assert body["model"] == "perplexity/pplx-decider-v1.3:free"
+        assert body["model"] == "perplexity/pplx-decider-v1.2"
         assert set(body["questions"]) == {"r1", "r3"}
         assert "Requirement: Explain widgets" in body["questions"]["r1"]["instructions"]
         assert set(body["questions"]["r1"]["criteria"]) == {"MET", "NOT_MET"}
